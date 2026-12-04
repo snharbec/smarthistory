@@ -131,6 +131,29 @@ Your own pane (`$REX_BLOCK`, which Rex sets in every terminal) is left out of th
 Not supported yet: output capture from Rex panes (commands are still recorded,
 without output).
 
+### Remote hosts
+
+Set `rex.hosts=all` (or a comma-separated list of `rex hosts` labels) and the
+`*` view also lists the sessions on your other Rex hosts. The snapshot script
+runs once per host through `rex -S HOST`, all hosts in parallel; a host that
+doesn't answer within `REX_PROBE_TIMEOUT_MS` is left out of the list.
+
+- Labels that name one machine (`lphar` and `har@lphar`, same endpoint) are
+  asked once, under the shortest label. A host that is this machine (by
+  hostname) is skipped.
+- Remote ids carry the host label in front: `lphar/block:…`,
+  `lphar/session:…`. The staged commands pass them on as they are, and
+  `smarthistory rex focus-pane` / `focus-session` and the `rex send` /
+  `rex capture` calls add `-S lphar` themselves.
+- Showing a remote session is a client action on that host. Your Rex app has a
+  separate client there, so the helper finds it by the app's label (the label
+  of the client that owns `$REX_BLOCK`).
+- Remote sessions are grouped as `host:label`.
+- Only the panes view goes remote. Directory markers and reusing a session for a
+  source directory still use this machine's sessions, since remote paths
+  aren't local paths. Commands typed on a remote host are recorded only by a
+  smarthistory installed there, in that host's own database.
+
 ## What flows use the backend
 
 ### `#` mode (directories) — see [`docs/modes/directories.md`](modes/directories.md)
