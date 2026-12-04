@@ -92,6 +92,7 @@ value" so you can confirm what the TUI actually sees.
   - [`prefix.<name>`](#prefixname)
 - [Multiplexer integration](#multiplexer-integration)
   - [`multiplexer`](#multiplexer)
+  - [`rex.hosts`](#rexhosts)
   - [`sessiondirs`](#sessiondirs)
   - [`homemap`](#homemap)
   - [`session.<key>`](#sessionkey)
@@ -1310,6 +1311,24 @@ multiplexer=herdr
 ```sh
 # Or via the environment (wins over the config file):
 export SMARTHISTORY_MULTIPLEXER=herdr
+```
+
+### `rex.hosts`
+
+|                  |                                         |
+| ---------------- | --------------------------------------- |
+| **Type**         | `off` \| `all` \| comma-separated labels |
+| **Default**      | `off`                                   |
+| **Env override** | `SMARTHISTORY_REX_HOSTS` (wins over config) |
+
+With `multiplexer=rex`, also list the sessions of your other Rex hosts (the
+ones `rex hosts` shows) in the `*` panes view. `all` takes every host; a list
+such as `lphar,PROXMOX` takes only those labels. Remote sessions appear as
+`host:label`, and selecting one of their panes shows it in your Rex app. See
+[docs/multiplexer.md](multiplexer.md#remote-hosts).
+
+```ini
+rex.hosts=all
 ```
 
 ### `sessiondirs`

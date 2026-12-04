@@ -1887,6 +1887,7 @@ fn print_config_list<W: std::fmt::Write>(f: &mut W, cfg: &Config) {
     let _ = writeln!(f, "  zsh.mode = {}", cfg.zsh_default_mode);
     let _ = writeln!(f, "  initialmode = {}", cfg.initial_mode());
     let _ = writeln!(f, "  multiplexer = {}", cfg.multiplexer().as_str());
+    let _ = writeln!(f, "  rex.hosts = {}", cfg.rex_hosts);
     let _ = writeln!(f, "  panes.layout = {}", cfg.pane_layout().as_str());
     let _ = writeln!(f, "  panes.shortcutprefix = {:?}", cfg.panes_shortcut_prefix);
     use crate::tui::bindings::ALL_ACTIONS;
@@ -2739,6 +2740,11 @@ pub struct Config {
     /// and the default (tmux)
     /// is used.
     multiplexer: crate::multiplexer::MultiplexerKind,
+    /// Which of the user's other Rex hosts (`rex hosts`) the `*`
+    /// panes view also lists, from `rex.hosts=off|all|label,label`
+    /// (default `off`) or `SMARTHISTORY_REX_HOSTS`. Kept raw; the Rex
+    /// backend parses it, see `multiplexer::rex::parse_host_selection`.
+    rex_hosts: String,
     /// Where the details / output-preview panes dock, from
     /// `panes.layout=bottom|right` (default `bottom`, the historical
     /// layout with the detail row below the list). `right` makes the
@@ -2943,6 +2949,7 @@ impl Config {
             shellintegration_osc133_enabled: true,
             tui_highlight: false,
             tui_ascii_glyphs: false,
+            rex_hosts: "off".to_string(),
             commentexpand_enabled: false,
             globcomplete_enabled: false,
             zsh_default_mode: "sess".to_string(),
@@ -3091,6 +3098,9 @@ impl Config {
         // in the env var can't
         // silently disable
         // directory switching.
+        if let Ok(raw) = env::var("SMARTHISTORY_REX_HOSTS") {
+            self.rex_hosts = raw;
+        }
         if let Ok(raw) = env::var("SMARTHISTORY_MULTIPLEXER") {
             match crate::multiplexer::MultiplexerKind::parse(&raw) {
                 Some(kind) => self.multiplexer = kind,
@@ -3292,6 +3302,9 @@ impl Config {
                     ) {
                         self.initial_mode = upper;
                     }
+                }
+                "rex.hosts" => {
+                    self.rex_hosts = value.trim().trim_matches('"').to_string();
                 }
                 "multiplexer" => match crate::multiplexer::MultiplexerKind::parse(value) {
                     Some(kind) => self.multiplexer = kind,
@@ -4530,6 +4543,11 @@ impl Config {
     /// comment. Default `false`.
     pub fn tui_highlight(&self) -> bool {
         self.tui_highlight
+    }
+
+    /// `rex.hosts` — see the `rex_hosts` field.
+    pub fn rex_hosts(&self) -> String {
+        self.rex_hosts.clone()
     }
 
     /// `tui.glyphs=ascii` — see the `tui_ascii_glyphs` field.
@@ -10080,6 +10098,7 @@ fn run_command(args: Args) -> anyhow::Result<()> {
                         None => println!("ALL"),
                     },
                     "multiplexer" => println!("{}", cfg.multiplexer().as_str()),
+                    "rex.hosts" => println!("{}", cfg.rex_hosts),
                     "dropdown.enabled" => {
                         println!("{}", if cfg.dropdown_enabled { "on" } else { "off" })
                     }

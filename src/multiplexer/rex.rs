@@ -19,6 +19,18 @@
 //! helpers ([`rex_focus_pane`], [`rex_focus_session`], [`rex_new`])
 //! that resolve the ids first, the same way herdr's pane focus goes
 //! through `smarthistory herdr focus-pane`.
+//!
+//! ## Remote hosts
+//!
+//! With `rex.hosts=all` (or a list of host labels) the `*` panes view
+//! also lists the sessions of the user's other Rex hosts (`rex hosts`):
+//! the same snapshot script runs once per host through `rex -S HOST`,
+//! in parallel. Ids from a remote host carry the host's label in front
+//! (`lphar/block:…`, see [`qualify`]), so every staged command and
+//! `smarthistory rex ...` helper knows where to send its `rex` calls
+//! without any extra state. Only the panes list goes remote: the
+//! directory-mode snapshot and the session list used to reuse a session
+//! for a directory stay local, since their paths are this machine's.
 
 use super::{ActiveContext, CurrentPaneInfo, MultiplexerBackend, MultiplexerKind, MuxSession};
 use std::path::Path;
@@ -106,6 +118,10 @@ pub(crate) struct RexBlock {
     /// reported (e.g. `working`, `idle`). Empty when it reported none.
     #[serde(default)]
     pub agent_states: String,
+    /// The `rex hosts` label this block lives on; empty on this
+    /// machine. Not part of the script's output: set after parsing.
+    #[serde(default)]
+    pub host: String,
 }
 
 impl RexBlock {
@@ -148,29 +164,245 @@ pub(crate) fn parse_snapshot(stdout: &str) -> Vec<RexBlock> {
 /// Run `rex` with a bounded wait. `None` on spawn failure, timeout or
 /// a non-zero exit.
 fn rex_run(args: &[&str]) -> Option<String> {
+    rex_run_on(None, args)
+}
+
+/// [`rex_run`] against `host` (`rex -S HOST ...`), or this machine.
+fn rex_run_on(host: Option<&str>, args: &[&str]) -> Option<String> {
     let timeout_ms: u64 = std::env::var("REX_PROBE_TIMEOUT_MS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(2000);
-    let out = super::run_bounded("rex", args, timeout_ms)?;
+    let out = super::run_bounded("rex", &on_host(host, args), timeout_ms)?;
     Some(String::from_utf8_lossy(&out).into_owned())
 }
 
-fn snapshot_blocks() -> Vec<RexBlock> {
-    rex_run(&["do", "-e", SNAPSHOT_LUA])
+/// `args` with `-S HOST` in front when `host` is given. Rex wants the
+/// server flag before the command.
+fn on_host<'a>(host: Option<&'a str>, args: &[&'a str]) -> Vec<&'a str> {
+    let mut all = Vec::with_capacity(args.len() + 2);
+    if let Some(h) = host {
+        all.extend(["-S", h]);
+    }
+    all.extend_from_slice(args);
+    all
+}
+
+/// Every block on `host` (`None`: this machine), with raw Rex ids.
+fn snapshot_host(host: Option<&str>) -> Vec<RexBlock> {
+    let mut blocks = rex_run_on(host, &["do", "-e", SNAPSHOT_LUA])
         .map(|s| parse_snapshot(&s))
+        .unwrap_or_default();
+    if let Some(h) = host {
+        for b in &mut blocks {
+            b.host = h.to_string();
+        }
+    }
+    blocks
+}
+
+/// This machine's blocks.
+fn snapshot_blocks() -> Vec<RexBlock> {
+    snapshot_host(None)
+}
+
+/// This machine's blocks, then those of every remote host
+/// [`remote_hosts`] picks. Hosts are asked in parallel, so a host that
+/// doesn't answer costs one probe timeout, not one per host; its
+/// blocks are simply missing.
+fn snapshot_all_blocks() -> Vec<RexBlock> {
+    let hosts = remote_hosts();
+    if hosts.is_empty() {
+        return snapshot_blocks();
+    }
+    std::thread::scope(|scope| {
+        let remote: Vec<_> = hosts
+            .iter()
+            .map(|h| scope.spawn(move || snapshot_host(Some(h))))
+            .collect();
+        let mut all = snapshot_blocks();
+        for handle in remote {
+            all.extend(handle.join().unwrap_or_default());
+        }
+        all
+    })
+}
+
+/// Put a remote host's label in front of a Rex id: `lphar/block:…`.
+/// Local ids (empty `host`) stay as they are.
+pub(crate) fn qualify(host: &str, id: &str) -> String {
+    if host.is_empty() || id.is_empty() {
+        id.to_string()
+    } else {
+        format!("{host}/{id}")
+    }
+}
+
+/// Undo [`qualify`]: the host (if any) and the raw Rex id. Only a
+/// suffix that looks like a Rex id counts, so a plain session label
+/// with a `/` in it stays a label.
+pub(crate) fn split_target(target: &str) -> (Option<&str>, &str) {
+    if let Some((host, id)) = target.rsplit_once('/')
+        && !host.is_empty()
+        && ["session:", "block:", "window:"].iter().any(|p| id.starts_with(p))
+    {
+        return (Some(host), id);
+    }
+    (None, target)
+}
+
+/// Which remote hosts `rex.hosts` asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HostSelection {
+    /// This machine only (the default).
+    Off,
+    /// Every host `rex hosts` knows.
+    All,
+    /// Only these host labels.
+    Only(Vec<String>),
+}
+
+/// Parse a `rex.hosts` value: `off` (default), `all`, or a
+/// comma-separated list of `rex hosts` labels.
+pub(crate) fn parse_host_selection(raw: &str) -> HostSelection {
+    let raw = raw.trim();
+    match raw.to_ascii_lowercase().as_str() {
+        "" | "off" | "none" | "no" | "false" | "0" => HostSelection::Off,
+        "all" | "on" | "yes" | "true" | "1" => HostSelection::All,
+        _ => {
+            let labels: Vec<String> = raw
+                .split(',')
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect();
+            if labels.is_empty() {
+                HostSelection::Off
+            } else {
+                HostSelection::Only(labels)
+            }
+        }
+    }
+}
+
+/// The machine part of an endpoint such as `ssh://har@lphar:22`,
+/// lowercased and cut at the first dot: `lphar`.
+fn endpoint_machine(endpoint: &str) -> String {
+    let rest = endpoint.split_once("://").map(|(_, r)| r).unwrap_or(endpoint);
+    let rest = rest.rsplit_once('@').map(|(_, r)| r).unwrap_or(rest);
+    let rest = rest.split(['/', ':']).next().unwrap_or_default();
+    short_machine(rest)
+}
+
+fn short_machine(name: &str) -> String {
+    name.split('.').next().unwrap_or_default().to_ascii_lowercase()
+}
+
+/// Pick the host labels to snapshot from `rex hosts --json`.
+///
+/// Several labels often name one machine (`lphar` and `har@lphar`,
+/// both `ssh://har@lphar`): hosts are grouped by their endpoints and
+/// each machine is asked once, under its shortest label (or the label
+/// the user listed). Hosts whose endpoint is `this_machine` (its short
+/// hostname) are left out: their sessions are already the local ones.
+pub(crate) fn pick_hosts(reply: &str, selection: &HostSelection, this_machine: &str) -> Vec<String> {
+    #[derive(serde::Deserialize)]
+    struct Reply {
+        #[serde(default)]
+        hosts: Vec<Entry>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        host: Host,
+    }
+    #[derive(serde::Deserialize)]
+    struct Host {
+        #[serde(default)]
+        label: String,
+        #[serde(default)]
+        endpoints: Vec<String>,
+    }
+    if *selection == HostSelection::Off {
+        return Vec::new();
+    }
+    let Ok(reply) = serde_json::from_str::<Reply>(reply.trim()) else {
+        return Vec::new();
+    };
+    let me = short_machine(this_machine);
+    // (endpoint key, chosen label), first-seen order.
+    let mut picked: Vec<(String, String)> = Vec::new();
+    for entry in reply.hosts {
+        let Host { label, mut endpoints } = entry.host;
+        if label.is_empty() {
+            continue;
+        }
+        if let HostSelection::Only(wanted) = selection
+            && !wanted.contains(&label)
+        {
+            continue;
+        }
+        if !me.is_empty()
+            && (short_machine(&label) == me
+                || endpoints.iter().any(|e| endpoint_machine(e) == me))
+        {
+            continue;
+        }
+        endpoints.sort();
+        let key = if endpoints.is_empty() { label.clone() } else { endpoints.join(" ") };
+        match picked.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, chosen)) => {
+                if label.len() < chosen.len() {
+                    *chosen = label;
+                }
+            }
+            None => picked.push((key, label)),
+        }
+    }
+    picked.into_iter().map(|(_, label)| label).collect()
+}
+
+/// This machine's hostname, or empty when it can't be read.
+fn local_hostname() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is a valid, writable buffer of the length passed.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return String::new();
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+/// The remote hosts to include, from `rex.hosts` and `rex hosts --json`.
+fn remote_hosts() -> Vec<String> {
+    let selection = parse_host_selection(&crate::Config::load().rex_hosts());
+    if selection == HostSelection::Off {
+        return Vec::new();
+    }
+    rex_run(&["hosts", "--json"])
+        .map(|reply| pick_hosts(&reply, &selection, &local_hostname()))
         .unwrap_or_default()
 }
 
 fn block_to_pane(b: RexBlock) -> CurrentPaneInfo {
     let agent_waiting = b.agent_waiting();
+    // A remote session is shown as `host:label`, so it gets its own
+    // group in the panes view even when a local session has the same
+    // label.
+    let session_label = if b.host.is_empty() {
+        b.session_label
+    } else if b.session_label.is_empty() {
+        b.host.clone()
+    } else {
+        format!("{}:{}", b.host, b.session_label)
+    };
     CurrentPaneInfo {
-        pane_id: b.block_id,
+        pane_id: qualify(&b.host, &b.block_id),
         // The workspace-row focus target (see `focus_session`): the
         // session id, which `session.select` needs.
-        window_id: b.session_id,
-        tab_id: b.window_id,
-        session_label: b.session_label,
+        window_id: qualify(&b.host, &b.session_id),
+        tab_id: qualify(&b.host, &b.window_id),
+        session_label,
         path: b.cwd,
         current_command: b.command,
         is_last: false,
@@ -228,7 +460,7 @@ impl MultiplexerBackend for RexBackend {
     }
 
     fn snapshot_all_panes(&self) -> Vec<CurrentPaneInfo> {
-        snapshot_blocks().into_iter().map(block_to_pane).collect()
+        snapshot_all_blocks().into_iter().map(block_to_pane).collect()
     }
 
     fn focus_command(&self, pane_id: &str) -> Option<String> {
@@ -268,6 +500,8 @@ impl MultiplexerBackend for RexBackend {
         ))
     }
 
+    /// This machine's sessions only: the caller reuses one for a local
+    /// directory, and a remote session's roots are the remote's paths.
     fn list_sessions(&self) -> Option<Vec<MuxSession>> {
         let out = rex_run(&["do", "-e", SNAPSHOT_LUA])?;
         Some(sessions_from_blocks(&parse_snapshot(&out)))
@@ -277,9 +511,14 @@ impl MultiplexerBackend for RexBackend {
         if pane_id.is_empty() {
             return None;
         }
-        let block = crate::util::shell_quote(pane_id);
+        let (host, raw) = split_target(pane_id);
+        let rex = match host {
+            Some(h) => format!("rex -S {}", crate::util::shell_quote(h)),
+            None => "rex".to_string(),
+        };
+        let block = crate::util::shell_quote(raw);
         Some(format!(
-            "rex send -b {block} {} && rex send-key -b {block} enter",
+            "{rex} send -b {block} {} && {rex} send-key -b {block} enter",
             crate::util::shell_quote(body)
         ))
     }
@@ -288,7 +527,8 @@ impl MultiplexerBackend for RexBackend {
         if pane_id.is_empty() {
             return None;
         }
-        let text = rex_run(&["capture", "-b", pane_id, "--trim"])?;
+        let (host, raw) = split_target(pane_id);
+        let text = rex_run_on(host, &["capture", "-b", raw, "--trim"])?;
         let all: Vec<&str> = text.lines().collect();
         let start = all.len().saturating_sub(lines);
         Some(all[start..].join("\n"))
@@ -301,8 +541,14 @@ impl MultiplexerBackend for RexBackend {
 
 /// Run `rex`, returning stdout or an error naming the failed command.
 fn rex_checked(args: &[&str]) -> Result<String, String> {
+    rex_checked_on(None, args)
+}
+
+/// [`rex_checked`] against `host` (`rex -S HOST ...`), or this machine.
+fn rex_checked_on(host: Option<&str>, args: &[&str]) -> Result<String, String> {
+    let args = on_host(host, args);
     let out = std::process::Command::new("rex")
-        .args(args)
+        .args(&args)
         .output()
         .map_err(|e| format!("could not run rex: {e}"))?;
     if !out.status.success() {
@@ -319,10 +565,18 @@ fn rex_checked(args: &[&str]) -> Result<String, String> {
 /// refuses to guess ("client target default is ambiguous"), and the
 /// block focus that already ran is left behind in a session nobody is
 /// looking at. So name the client explicitly: the one the user is
-/// typing into, see [`caller_client`].
-fn select_session(session_id: &str, window_id: Option<&str>) -> Result<(), String> {
+/// typing into, see [`caller_client`]. On a remote host that app has
+/// a client of its own, found by its label, see [`remote_client`].
+fn select_session(
+    host: Option<&str>,
+    session_id: &str,
+    window_id: Option<&str>,
+) -> Result<(), String> {
     let sid = format!("session_id={session_id}");
-    let client = caller_client();
+    let client = match host {
+        Some(h) => remote_client(h),
+        None => caller_client(),
+    };
     let mut args: Vec<&str> = Vec::new();
     if let Some(c) = client.as_deref() {
         args.extend(["-C", c]);
@@ -333,41 +587,96 @@ fn select_session(session_id: &str, window_id: Option<&str>) -> Result<(), Strin
         wid = format!("window_id={w}");
         args.push(&wid);
     }
-    rex_checked(&args).map(|_| ())
+    rex_checked_on(host, &args).map(|_| ())
+}
+
+/// The client on `host` that belongs to the app the user types into.
+///
+/// An app connects to every host separately, and each connection gets
+/// its own client id, so the local one ([`caller_client`]) means
+/// nothing on `host`. The app's label (`arrakis`) is the same on both:
+/// look it up here, then find the app client with that label there.
+/// `None` leaves the choice to `rex`.
+fn remote_client(host: &str) -> Option<String> {
+    let label = caller_client().and_then(|c| {
+        let local = rex_checked(&["client", "ls", "--json"]).ok()?;
+        client_label(&local, &c)
+    });
+    let remote = rex_checked_on(Some(host), &["client", "ls", "--json"]).ok()?;
+    pick_app_client(&remote, label.as_deref())
+}
+
+/// The label of client `id` (its full id, or the label itself) in a
+/// `rex client ls --json` reply.
+pub(crate) fn client_label(reply: &str, id: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(reply.trim()).ok()?;
+    v.get("clients")?.as_array()?.iter().find_map(|c| {
+        let label = c.get("info")?.get("label")?.as_str()?;
+        let cid = c.get("client_id").and_then(|i| i.as_str()).unwrap_or_default();
+        (cid == id || label == id).then(|| label.to_string())
+    })
+}
+
+/// The app client to drive in a `rex client ls --json` reply: the one
+/// labelled `label`, else the only app client there is.
+pub(crate) fn pick_app_client(reply: &str, label: Option<&str>) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(reply.trim()).ok()?;
+    let apps: Vec<&serde_json::Value> = v
+        .get("clients")?
+        .as_array()?
+        .iter()
+        .filter(|c| c.get("info").and_then(|i| i.get("kind")).and_then(|k| k.as_str()) == Some("app"))
+        .collect();
+    let id = |c: &serde_json::Value| c.get("client_id")?.as_str().map(str::to_string);
+    if let Some(l) = label
+        && let Some(c) = apps.iter().find(|c| {
+            c.get("info").and_then(|i| i.get("label")).and_then(|x| x.as_str()) == Some(l)
+        })
+    {
+        return id(c);
+    }
+    match apps.as_slice() {
+        [only] => id(only),
+        _ => None,
+    }
 }
 
 /// `smarthistory rex focus-pane <block>`: focus the block inside its
 /// session, then make the app show that session and window.
-pub fn rex_focus_pane(block_id: &str) -> Result<(), String> {
-    if block_id.is_empty() {
+/// A block on a remote host comes as `HOST/block:…` (see [`qualify`]).
+pub fn rex_focus_pane(target: &str) -> Result<(), String> {
+    if target.is_empty() {
         return Err("no block id given".to_string());
     }
-    let blocks = snapshot_blocks();
+    let (host, block_id) = split_target(target);
+    let blocks = snapshot_host(host);
     let block = blocks
         .iter()
         .find(|b| b.block_id == block_id)
-        .ok_or_else(|| format!("rex block {block_id} not found"))?;
-    rex_checked(&["focus", "-s", &block.session_id, block_id])?;
+        .ok_or_else(|| format!("rex block {target} not found"))?;
+    rex_checked_on(host, &["focus", "-s", &block.session_id, block_id])?;
     // `rex focus` is server state: it already made the block's window
     // active. Only a jump to another session needs the app to switch,
     // and that client action needs Remote Control in the app, so skip
     // it when the app already shows the target session.
-    if caller_session().as_deref() == Some(block.session_id.as_str()) {
+    if host.is_none() && caller_session().as_deref() == Some(block.session_id.as_str()) {
         return Ok(());
     }
-    select_session(&block.session_id, Some(&block.window_id))
+    select_session(host, &block.session_id, Some(&block.window_id))
 }
 
 /// `smarthistory rex focus-session <session>`: show a session, given
-/// by id or label.
-pub fn rex_focus_session(session: &str) -> Result<(), String> {
-    if session.is_empty() {
+/// by id or label. A remote session comes as `HOST/session:…`.
+pub fn rex_focus_session(target: &str) -> Result<(), String> {
+    if target.is_empty() {
         return Err("no session given".to_string());
     }
+    let (host, session) = split_target(target);
     let id = if session.starts_with("session:") {
         session.to_string()
     } else {
-        let listed: serde_json::Value = serde_json::from_str(&rex_checked(&["ls", "--json"])?)
+        let listed: serde_json::Value =
+            serde_json::from_str(&rex_checked_on(host, &["ls", "--json"])?)
             .map_err(|e| format!("could not parse `rex ls --json`: {e}"))?;
         listed
             .get("sessions")
@@ -380,7 +689,7 @@ pub fn rex_focus_session(session: &str) -> Result<(), String> {
             .and_then(|s| s.get("session_id")?.as_str().map(str::to_string))
             .ok_or_else(|| format!("rex session {session:?} not found"))?
     };
-    select_session(&id, None)
+    select_session(host, &id, None)
 }
 
 /// `smarthistory rex new <label> <dir>`: create a session rooted at
@@ -393,7 +702,7 @@ pub fn rex_new(label: &str, dir: &str) -> Result<(), String> {
         .get("session_id")
         .and_then(|s| s.as_str())
         .ok_or_else(|| "`rex new --json` returned no session_id".to_string())?;
-    select_session(sid, None)
+    select_session(None, sid, None)
 }
 
 /// `rex block inspect $REX_BLOCK --json` (the terminal this runs in),
@@ -486,7 +795,7 @@ pub(crate) fn rex_last_session(print: bool) -> Result<(), String> {
         println!("{label}");
         return Ok(());
     }
-    select_session(&target.session_id, Some(&target.window_id))
+    select_session(None, &target.session_id, Some(&target.window_id))
 }
 
 #[cfg(test)]
@@ -504,6 +813,7 @@ mod tests {
             cwd: cwd.into(),
             command: "zsh".into(),
             agent_states: String::new(),
+            host: String::new(),
         }
     }
 
@@ -612,6 +922,101 @@ mod tests {
         assert_eq!(s[0].name, "work");
         assert_eq!(s[0].roots, ["/src", "/etc"]);
         assert_eq!(s[1].roots, ["/tmp"]);
+    }
+
+    #[test]
+    fn qualified_ids_round_trip() {
+        assert_eq!(qualify("", "block:x"), "block:x");
+        assert_eq!(qualify("lphar", "block:x"), "lphar/block:x");
+        assert_eq!(split_target("lphar/block:x"), (Some("lphar"), "block:x"));
+        assert_eq!(split_target("har@lphar/session:a"), (Some("har@lphar"), "session:a"));
+        assert_eq!(split_target("block:x"), (None, "block:x"));
+        // A plain label with a slash is not a remote target.
+        assert_eq!(split_target("api/v2"), (None, "api/v2"));
+        assert_eq!(split_target("/session:a"), (None, "/session:a"));
+    }
+
+    #[test]
+    fn host_selection_parses() {
+        assert_eq!(parse_host_selection(""), HostSelection::Off);
+        assert_eq!(parse_host_selection(" OFF "), HostSelection::Off);
+        assert_eq!(parse_host_selection("all"), HostSelection::All);
+        assert_eq!(
+            parse_host_selection("lphar, PROXMOX ,"),
+            HostSelection::Only(vec!["lphar".into(), "PROXMOX".into()])
+        );
+        assert_eq!(parse_host_selection(" , "), HostSelection::Off);
+    }
+
+    const HOSTS: &str = r#"{
+      "home": {"label": "", "endpoint": "unix:///tmp/rex.sock", "this_machine": true},
+      "hosts": [
+        {"host": {"label": "har@lphar", "endpoints": ["ssh:\/\/har@lphar"]}},
+        {"host": {"label": "lphar", "endpoints": ["ssh://har@lphar"]}},
+        {"host": {"label": "PROXMOX", "endpoints": ["ssh://root@pve-1.fritz.box"]}},
+        {"host": {"label": "pve-1.fritz.box", "endpoints": ["ssh://root@pve-1.fritz.box"]}},
+        {"host": {"label": "arrakis", "endpoints": ["ssh://har@arrakis.fritz.box:22"]}}
+      ]
+    }"#;
+
+    #[test]
+    fn pick_hosts_dedupes_machines_and_skips_this_one() {
+        assert!(pick_hosts(HOSTS, &HostSelection::Off, "arrakis").is_empty());
+        assert_eq!(
+            pick_hosts(HOSTS, &HostSelection::All, "arrakis.fritz.box"),
+            ["lphar", "PROXMOX"]
+        );
+        assert_eq!(
+            pick_hosts(HOSTS, &HostSelection::All, ""),
+            ["lphar", "PROXMOX", "arrakis"]
+        );
+        let only = HostSelection::Only(vec!["har@lphar".into()]);
+        assert_eq!(pick_hosts(HOSTS, &only, "arrakis"), ["har@lphar"]);
+        assert!(pick_hosts("garbage", &HostSelection::All, "").is_empty());
+    }
+
+    #[test]
+    fn remote_block_maps_to_qualified_pane() {
+        let mut b = block("session:a", "work", "window:1", "block:x", "/home/har");
+        b.host = "lphar".into();
+        let p = block_to_pane(b.clone());
+        assert_eq!(p.pane_id, "lphar/block:x");
+        assert_eq!(p.window_id, "lphar/session:a");
+        assert_eq!(p.tab_id, "lphar/window:1");
+        assert_eq!(p.session_label, "lphar:work");
+        b.session_label.clear();
+        assert_eq!(block_to_pane(b).session_label, "lphar");
+    }
+
+    const CLIENTS: &str = r#"{"clients": [
+      {"client_id": "client:app1", "info": {"kind": "app", "label": "arrakis"}},
+      {"client_id": "client:cli", "info": {"kind": "cli"}},
+      {"client_id": "client:app2", "info": {"kind": "app", "label": "laptop"}}
+    ]}"#;
+
+    #[test]
+    fn remote_client_is_found_by_app_label() {
+        assert_eq!(client_label(CLIENTS, "client:app1").as_deref(), Some("arrakis"));
+        assert_eq!(client_label(CLIENTS, "laptop").as_deref(), Some("laptop"));
+        assert_eq!(client_label(CLIENTS, "client:nope"), None);
+        assert_eq!(pick_app_client(CLIENTS, Some("laptop")).as_deref(), Some("client:app2"));
+        // Two apps and no label: ambiguous, let rex decide.
+        assert_eq!(pick_app_client(CLIENTS, None), None);
+        let one = r#"{"clients": [{"client_id": "client:only", "info": {"kind": "app", "label": "x"}}]}"#;
+        assert_eq!(pick_app_client(one, Some("arrakis")).as_deref(), Some("client:only"));
+    }
+
+    #[test]
+    fn remote_staged_commands_name_the_host() {
+        let b = RexBackend;
+        assert_eq!(
+            b.focus_pane("lphar/block:x", "").unwrap(),
+            "smarthistory rex focus-pane lphar/block:x"
+        );
+        assert_eq!(
+            b.send_in_pane_command("har@lphar/block:x", "ls").unwrap(),
+            "rex -S har@lphar send -b block:x ls && rex -S har@lphar send-key -b block:x enter"
+        );
     }
 
     #[test]
