@@ -462,7 +462,8 @@
                 session_id TEXT NOT NULL,
                 exit_code INTEGER,
                 timestamp INTEGER,
-                mode TEXT NOT NULL DEFAULT 'command'
+                mode TEXT NOT NULL DEFAULT 'command',
+                host TEXT
             );
             CREATE UNIQUE INDEX idx_history_dedup ON history (command, directory, session_id);
             CREATE TABLE command_comments (command TEXT PRIMARY KEY, comment TEXT NOT NULL);
@@ -510,9 +511,127 @@
             exit_code: 0,
             timestamp: 1000,
             mode: "command".to_string(),
+            host: None,
             comment: None,
             output: None,
         }
+    }
+
+    /// `(exit_code, timestamp, host)` of the single history row for
+    /// `command`.
+    fn imported_row(conn: &Connection, command: &str) -> (i32, i64, Option<String>) {
+        conn.query_row(
+            "SELECT exit_code, timestamp, host FROM history WHERE command = ?1",
+            [command],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    /// Importing an older copy of a row (as a sync that already
+    /// happened the other way round would) must not move it back in
+    /// time or restore its older exit code.
+    #[test]
+    fn import_history_rows_keeps_the_newer_timestamp() {
+        let conn = import_test_db();
+        let mut newer = export_row("make", "/src", "sess-1");
+        newer.timestamp = 2000;
+        newer.exit_code = 0;
+        import_history_rows(&conn, &[newer], "here").unwrap();
+
+        let mut older = export_row("make", "/src", "sess-1");
+        older.timestamp = 1000;
+        older.exit_code = 2;
+        import_history_rows(&conn, &[older], "here").unwrap();
+
+        assert_eq!(imported_row(&conn, "make"), (0, 2000, None));
+    }
+
+    #[test]
+    fn import_history_rows_applies_a_newer_run() {
+        let conn = import_test_db();
+        import_history_rows(&conn, &[export_row("make", "/src", "sess-1")], "here").unwrap();
+
+        let mut newer = export_row("make", "/src", "sess-1");
+        newer.timestamp = 3000;
+        newer.exit_code = 1;
+        import_history_rows(&conn, &[newer], "here").unwrap();
+
+        assert_eq!(imported_row(&conn, "make"), (1, 3000, None));
+    }
+
+    /// A row from another machine keeps that machine's label; this
+    /// machine's own rows coming back from a peer are stored as
+    /// local (NULL), whatever form the hostname was exported in.
+    #[test]
+    fn import_history_rows_records_foreign_hosts_only() {
+        let conn = import_test_db();
+        let mut foreign = export_row("ls", "/tmp", "sess-a");
+        foreign.host = Some("Laptop.local".to_string());
+        let mut own = export_row("pwd", "/tmp", "sess-b");
+        own.host = Some("desk.example.com".to_string());
+        import_history_rows(&conn, &[foreign, own], "desk").unwrap();
+
+        assert_eq!(imported_row(&conn, "ls").2.as_deref(), Some("laptop"));
+        assert_eq!(imported_row(&conn, "pwd").2, None);
+    }
+
+    /// `host` is fixed by the first insert: a local row stays local
+    /// even if a later import labels the same row with a host.
+    #[test]
+    fn import_history_rows_never_changes_an_existing_host() {
+        let conn = import_test_db();
+        import_history_rows(&conn, &[export_row("ls", "/tmp", "sess-1")], "desk").unwrap();
+
+        let mut relabeled = export_row("ls", "/tmp", "sess-1");
+        relabeled.host = Some("laptop".to_string());
+        relabeled.timestamp = 5000;
+        import_history_rows(&conn, &[relabeled], "desk").unwrap();
+
+        assert_eq!(imported_row(&conn, "ls"), (0, 5000, None));
+    }
+
+    /// An export written before `host` existed still parses, and
+    /// leaves `host` out when written back.
+    #[test]
+    fn history_export_row_host_is_optional_in_json() {
+        let json = r#"{"id":1,"command":"ls","directory":"/","session_id":"s","exit_code":0,"timestamp":1,"mode":"command"}"#;
+        let row: HistoryExportRow = serde_json::from_str(json).unwrap();
+        assert_eq!(row.host, None);
+        assert!(!serde_json::to_string(&row).unwrap().contains("host"));
+    }
+
+    #[test]
+    fn migrate_history_host_column_adds_it_once() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE history (id INTEGER PRIMARY KEY, command TEXT NOT NULL);
+             INSERT INTO history (command) VALUES ('ls');",
+        )
+        .unwrap();
+        migrate_history_host_column(&conn).unwrap();
+        migrate_history_host_column(&conn).unwrap();
+        let host: Option<String> = conn
+            .query_row("SELECT host FROM history", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(host, None, "existing rows stay local");
+    }
+
+    #[test]
+    fn parse_time_bound_accepts_epoch_and_ages() {
+        assert_eq!(parse_time_bound_at("1700000000", 0), Ok(1_700_000_000));
+        assert_eq!(parse_time_bound_at("7d", 1_000_000), Ok(1_000_000 - 7 * 86_400));
+        assert_eq!(parse_time_bound_at("1d12h", 200_000), Ok(200_000 - 129_600));
+        assert!(parse_time_bound_at("", 0).is_err());
+        assert!(parse_time_bound_at("soon", 0).is_err());
+    }
+
+    #[test]
+    fn host_label_is_first_label_lowercased() {
+        assert_eq!(crate::util::host_label("MacBook-Pro.local"), "macbook-pro");
+        assert_eq!(crate::util::host_label("desk"), "desk");
+        assert_eq!(crate::util::host_label(" box.example.com "), "box");
+        assert_eq!(crate::util::host_label(""), "");
     }
 
     /// A fresh row (no existing `(command, directory, session_id)`
@@ -521,7 +640,7 @@
     fn import_history_rows_counts_fresh_rows_as_imported() {
         let conn = import_test_db();
         let rows = vec![export_row("ls", "/tmp", "sess-1")];
-        let (imported, updated) = import_history_rows(&conn, &rows).unwrap();
+        let (imported, updated) = import_history_rows(&conn, &rows, "here").unwrap();
         assert_eq!((imported, updated), (1, 0));
     }
 
@@ -534,9 +653,9 @@
     fn import_history_rows_counts_reimported_rows_as_updated() {
         let conn = import_test_db();
         let rows = vec![export_row("ls", "/tmp", "sess-1")];
-        import_history_rows(&conn, &rows).unwrap();
+        import_history_rows(&conn, &rows, "here").unwrap();
 
-        let (imported, updated) = import_history_rows(&conn, &rows).unwrap();
+        let (imported, updated) = import_history_rows(&conn, &rows, "here").unwrap();
         assert_eq!(
             (imported, updated),
             (0, 1),
@@ -547,7 +666,7 @@
     #[test]
     fn import_history_rows_mixed_batch_counts_each_correctly() {
         let conn = import_test_db();
-        import_history_rows(&conn, &[export_row("ls", "/tmp", "sess-1")]).unwrap();
+        import_history_rows(&conn, &[export_row("ls", "/tmp", "sess-1")], "here").unwrap();
 
         let (imported, updated) = import_history_rows(
             &conn,
@@ -555,6 +674,7 @@
                 export_row("ls", "/tmp", "sess-1"),  // pre-existing -> updated
                 export_row("pwd", "/tmp", "sess-1"), // new -> imported
             ],
+            "here",
         )
         .unwrap();
         assert_eq!((imported, updated), (1, 1));

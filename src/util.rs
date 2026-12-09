@@ -1268,3 +1268,33 @@ mod walker_tests;
 
 #[cfg(test)]
 mod tests;
+
+/// This machine's hostname, or empty when it can't be read.
+pub(crate) fn local_hostname() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is a valid, writable buffer of the length passed.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return String::new();
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+/// Normalize a hostname to the label stored in `history.host`: the
+/// first DNS label, lowercased. macOS reports `name` or `name.local`
+/// depending on the network, so the full name isn't stable enough to
+/// recognize this machine's own rows when they come back from a peer.
+pub(crate) fn host_label(hostname: &str) -> String {
+    hostname
+        .trim()
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// [`host_label`] of this machine.
+pub(crate) fn local_host_label() -> String {
+    host_label(&local_hostname())
+}

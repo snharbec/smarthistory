@@ -75,6 +75,17 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- History rows now record the machine they came from: a new `history.host`
+  column is empty for commands run on this machine and set by `import` for
+  commands exported elsewhere. `export` writes it, so exports from two
+  machines can be merged in either direction.
+- `export -` writes to stdout and `import -` reads stdin, so history can be
+  piped between machines: `smarthistory export - --since 7d --history-only |
+  ssh HOST smarthistory import -`.
+- `export --since`/`--until` also accept an age such as `7d` or `12h`.
+- `export --history-only` leaves out time tracking and source directories
+  (they describe one machine); `export --no-output` leaves out captured
+  output.
 - `tui.style=modern|classic` (default `modern`): a lighter TUI. Single top
   rules instead of rounded boxes, the view as a chip in a one-line prompt, a
   thin scrollbar, `…` for overflowing rows, per-mode Details, tree connectors
@@ -185,6 +196,10 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- `import` no longer moves a command back in time: when a command is already
+  in the database, the newer of the two timestamps wins, and the exit code
+  only changes with it. Importing the same file twice, or two files in either
+  order, gives the same result.
 - TUI: timestamps are shown in local time instead of UTC.
 - TUI: the `|` worktree picker is wider and shows when you last worked in each
   worktree (newest command in it or below it, not counting nested worktrees)

@@ -770,27 +770,42 @@ enum Commands {
     /// `project_current`/`project_pause` singleton state — a
     /// complete round-trip import is possible.
     Export {
-        /// Path to the output JSON file.
+        /// Path to the output JSON file, or `-` for stdout (e.g. to
+        /// pipe into `ssh HOST smarthistory import -`).
         filename: PathBuf,
-        /// Optional start timestamp (Unix epoch seconds). Only
+        /// Optional start: Unix epoch seconds, or an age such as
+        /// `7d`, `12h` or `1d6h` (that long before now). Only
         /// history/file-event/project-session entries with
         /// timestamp >= this value are exported. Comments and the
         /// `project_current`/`project_pause` snapshot are unaffected
         /// (they have no timestamp of their own to filter on).
-        #[arg(long)]
+        #[arg(long, value_parser = parse_time_bound)]
         since: Option<i64>,
-        /// Optional end timestamp (Unix epoch seconds). Only
+        /// Optional end, in the same forms as `--since`. Only
         /// history/file-event/project-session entries with
         /// timestamp <= this value are exported. Same exemptions as
         /// `--since`.
-        #[arg(long)]
+        #[arg(long, value_parser = parse_time_bound)]
         until: Option<i64>,
+        /// Export only command history and comments, leaving out
+        /// time tracking (file events, project sessions, the current
+        /// project and pause state) and source directories. Those
+        /// describe one machine, so this is the form for copying
+        /// history to another machine rather than making a backup.
+        #[arg(long)]
+        history_only: bool,
+        /// Leave captured command output out of the export.
+        #[arg(long)]
+        no_output: bool,
     },
     /// Import history and time-tracking data from a JSON file created
     /// by `export`.
     ///
     /// Existing `history` entries with the same (command, directory,
-    /// session_id) are updated; new entries are inserted. Comments
+    /// session_id) are updated; new entries are inserted. An update
+    /// keeps whichever timestamp is newer, so importing an older
+    /// file never moves a command back in time. Entries exported on
+    /// another machine keep that machine's name in `host`. Comments
     /// are upserted by command text. `file_events` rows are inserted
     /// only if not already present (they're an immutable log, so
     /// there's nothing to update). `project_sessions` rows are
@@ -800,7 +815,7 @@ enum Commands {
     /// database, so importing an old backup onto a live database
     /// can't revert the actual current project to a stale snapshot.
     Import {
-        /// Path to the input JSON file.
+        /// Path to the input JSON file, or `-` for stdin.
         filename: PathBuf,
     },
     /// One-time migration: shorten every stored directory to `~` form.
@@ -1125,6 +1140,11 @@ struct HistoryExportRow {
     exit_code: i32,
     timestamp: i64,
     mode: String,
+    /// The machine the command ran on ([`crate::util::host_label`]).
+    /// Absent in exports made before the `host` column existed; such
+    /// rows import as local (NULL), the right guess for a backup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host: Option<String>,
     /// Optional comment (from command_comments table).
     #[serde(skip_serializing_if = "Option::is_none")]
     comment: Option<String>,
@@ -6484,9 +6504,18 @@ fn import_project_pause(
 /// returning `(imported, updated)` counts. Extracted from
 /// `Commands::Import` so the insert-vs-update distinction is
 /// independently testable.
+///
+/// Merging is order-independent, so the same rows can be imported
+/// repeatedly or in any order (as syncing between machines does):
+/// an existing row keeps the newer of the two timestamps, and its
+/// exit code and mode only change along with it. A row's `host` is
+/// set when it's first inserted and never changed afterwards; a
+/// `host` equal to `local_host` (this machine's own rows coming back
+/// from a peer) is stored as NULL, meaning local.
 fn import_history_rows(
     conn: &Connection,
     rows: &[HistoryExportRow],
+    local_host: &str,
 ) -> anyhow::Result<(usize, usize)> {
     let mut imported = 0usize;
     let mut updated = 0usize;
@@ -6506,14 +6535,25 @@ fn import_history_rows(
             .optional()?
             .is_some();
 
-        // Upsert the history row.
+        let host = row
+            .host
+            .as_deref()
+            .map(crate::util::host_label)
+            .filter(|h| !h.is_empty() && h != local_host);
+
+        // Upsert the history row. The CASEs read the pre-update
+        // `timestamp`, so all three SETs compare against the same
+        // old value. COALESCE because SQLite's multi-argument MAX
+        // returns NULL if any argument is NULL.
         conn.execute(
-            "INSERT INTO history (command, directory, session_id, exit_code, timestamp, mode) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+            "INSERT INTO history (command, directory, session_id, exit_code, timestamp, mode, host) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
              ON CONFLICT (command, directory, session_id) DO UPDATE \
-             SET timestamp = excluded.timestamp, \
-                 exit_code = excluded.exit_code, \
-                 mode = excluded.mode",
+             SET exit_code = CASE WHEN excluded.timestamp >= COALESCE(timestamp, 0) \
+                                  THEN excluded.exit_code ELSE exit_code END, \
+                 mode = CASE WHEN excluded.timestamp >= COALESCE(timestamp, 0) \
+                             THEN excluded.mode ELSE mode END, \
+                 timestamp = MAX(COALESCE(timestamp, 0), excluded.timestamp)",
             params![
                 row.command,
                 row.directory,
@@ -6521,6 +6561,7 @@ fn import_history_rows(
                 row.exit_code,
                 row.timestamp,
                 row.mode,
+                host,
             ],
         )?;
 
@@ -6706,6 +6747,10 @@ fn init_db() -> anyhow::Result<Connection> {
     migrate_history_comment_column(&conn)?;
     // If an older database is missing the `mode` column, add it.
     migrate_history_mode_column(&conn)?;
+    // Same for `host` (see `migrate_history_host_column`). Must run
+    // after `migrate_history_comment_column`, whose table rebuild
+    // doesn't know about this column.
+    migrate_history_host_column(&conn)?;
     // Called AFTER both migrations above, not alongside
     // `idx_history_dedup` earlier in this function:
     // `migrate_history_comment_column` recreates the `history`
@@ -7582,6 +7627,23 @@ fn format_duration_secs(secs: i64) -> String {
     } else {
         format!("{s}s")
     }
+}
+
+/// `export --since`/`--until` value: Unix epoch seconds as digits,
+/// otherwise an age in [`parse_duration_to_secs`]'s format, counted
+/// back from now.
+fn parse_time_bound(s: &str) -> Result<i64, String> {
+    parse_time_bound_at(s, chrono::Utc::now().timestamp())
+}
+
+fn parse_time_bound_at(s: &str, now: i64) -> Result<i64, String> {
+    let s = s.trim();
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        return s.parse::<i64>().map_err(|e| e.to_string());
+    }
+    parse_duration_to_secs(s)
+        .map(|secs| now - secs)
+        .map_err(|e| format!("{e}; or Unix epoch seconds"))
 }
 
 /// Parse a `--since` duration string into seconds — the inverse of
@@ -8485,6 +8547,26 @@ fn migrate_history_mode_column(conn: &Connection) -> anyhow::Result<()> {
         "ALTER TABLE history ADD COLUMN mode TEXT NOT NULL DEFAULT 'command'",
         [],
     )?;
+    Ok(())
+}
+
+/// Add the nullable `history.host` column to an older database.
+///
+/// `host` names the machine a row was recorded on, for rows that
+/// came in through `import` from another machine. NULL means "this
+/// machine": every local insert path leaves it unset, so existing
+/// rows need no backfill and a hostname change never turns this
+/// machine's own history foreign. `export` fills NULL in with this
+/// machine's [`crate::util::host_label`], and `import` maps that label
+/// back to NULL (see [`import_history_rows`]).
+fn migrate_history_host_column(conn: &Connection) -> anyhow::Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(history)")?;
+    let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    let has_host = names.filter_map(|n| n.ok()).any(|n| n == "host");
+    if has_host {
+        return Ok(());
+    }
+    conn.execute("ALTER TABLE history ADD COLUMN host TEXT", [])?;
     Ok(())
 }
 
@@ -10240,7 +10322,10 @@ fn run_command(args: Args) -> anyhow::Result<()> {
             filename,
             since,
             until,
+            history_only,
+            no_output,
         } => {
+            let local_host = crate::util::local_host_label();
             // Build the time-range filter, one copy per query since
             // the timestamp column differs (`h.timestamp` for
             // history, `timestamp`/`start_ts` for the others).
@@ -10249,10 +10334,11 @@ fn run_command(args: Args) -> anyhow::Result<()> {
             let sessions_time_clause = time_range_clause("start_ts", since, until);
 
             // Fetch history rows with their comments and output.
+            let output_column = if no_output { "NULL" } else { "o.output" };
             let sql = format!(
                 "SELECT h.id, h.command, h.directory, h.session_id, \
                         h.exit_code, h.timestamp, h.mode, \
-                        c.comment, o.output \
+                        c.comment, {output_column}, h.host \
                  FROM history h \
                  LEFT JOIN command_comments c ON h.command = c.command \
                  LEFT JOIN history_output o ON h.id = o.history_id \
@@ -10274,6 +10360,11 @@ fn run_command(args: Args) -> anyhow::Result<()> {
                     mode: row.get::<_, String>(6)?,
                     comment: row.get::<_, Option<String>>(7)?,
                     output: row.get::<_, Option<String>>(8)?,
+                    // NULL means recorded here; name this machine so
+                    // the importing side can tell the rows apart.
+                    host: row
+                        .get::<_, Option<String>>(9)?
+                        .or_else(|| Some(local_host.clone()).filter(|h| !h.is_empty())),
                 })
             })?;
             let mut history = Vec::new();
@@ -10295,80 +10386,89 @@ fn run_command(args: Args) -> anyhow::Result<()> {
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
 
-            let sql = format!(
-                "SELECT path, event_kind, project_slug, timestamp FROM file_events \
-                 WHERE 1=1{} ORDER BY timestamp ASC",
-                file_events_time_clause.clause
-            );
-            let params_ref: Vec<&dyn rusqlite::ToSql> = file_events_time_clause
-                .params
-                .iter()
-                .map(|p| p.as_ref())
-                .collect();
-            let mut stmt = conn.prepare(&sql)?;
-            let file_events = stmt
-                .query_map(&params_ref[..], |row| {
-                    Ok(FileEventExportRow {
-                        path: row.get(0)?,
-                        event_kind: row.get(1)?,
-                        project_slug: row.get(2)?,
-                        timestamp: row.get(3)?,
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
+            // Time tracking and sources describe this machine, so a
+            // `--history-only` export (for another machine) leaves
+            // them out.
+            let (file_events, project_sessions, project_current, project_pause, sources) =
+                if history_only {
+                    (Vec::new(), Vec::new(), None, None, Vec::new())
+                } else {
+                    let sql = format!(
+                        "SELECT path, event_kind, project_slug, timestamp FROM file_events \
+                         WHERE 1=1{} ORDER BY timestamp ASC",
+                        file_events_time_clause.clause
+                    );
+                    let params_ref: Vec<&dyn rusqlite::ToSql> = file_events_time_clause
+                        .params
+                        .iter()
+                        .map(|p| p.as_ref())
+                        .collect();
+                    let mut stmt = conn.prepare(&sql)?;
+                    let file_events = stmt
+                        .query_map(&params_ref[..], |row| {
+                            Ok(FileEventExportRow {
+                                path: row.get(0)?,
+                                event_kind: row.get(1)?,
+                                project_slug: row.get(2)?,
+                                timestamp: row.get(3)?,
+                            })
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
 
-            let sql = format!(
-                "SELECT project_slug, start_ts, end_ts, end_reason FROM project_sessions \
-                 WHERE 1=1{} ORDER BY start_ts ASC",
-                sessions_time_clause.clause
-            );
-            let params_ref: Vec<&dyn rusqlite::ToSql> = sessions_time_clause
-                .params
-                .iter()
-                .map(|p| p.as_ref())
-                .collect();
-            let mut stmt = conn.prepare(&sql)?;
-            let project_sessions = stmt
-                .query_map(&params_ref[..], |row| {
-                    Ok(ProjectSessionExportRow {
-                        project_slug: row.get(0)?,
-                        start_ts: row.get(1)?,
-                        end_ts: row.get(2)?,
-                        end_reason: row.get(3)?,
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
+                    let sql = format!(
+                        "SELECT project_slug, start_ts, end_ts, end_reason FROM project_sessions \
+                         WHERE 1=1{} ORDER BY start_ts ASC",
+                        sessions_time_clause.clause
+                    );
+                    let params_ref: Vec<&dyn rusqlite::ToSql> = sessions_time_clause
+                        .params
+                        .iter()
+                        .map(|p| p.as_ref())
+                        .collect();
+                    let mut stmt = conn.prepare(&sql)?;
+                    let project_sessions = stmt
+                        .query_map(&params_ref[..], |row| {
+                            Ok(ProjectSessionExportRow {
+                                project_slug: row.get(0)?,
+                                start_ts: row.get(1)?,
+                                end_ts: row.get(2)?,
+                                end_reason: row.get(3)?,
+                            })
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
 
-            // The two singleton tables are current-state snapshots,
-            // not a time-ranged log — always included regardless of
-            // `--since`/`--until`.
-            use rusqlite::OptionalExtension;
-            let project_current = conn
-                .query_row(
-                    "SELECT project_slug, set_ts FROM project_current WHERE id = 1",
-                    [],
-                    |row| {
-                        Ok(ProjectCurrentExportRow {
-                            project_slug: row.get(0)?,
-                            set_ts: row.get(1)?,
-                        })
-                    },
-                )
-                .optional()?;
-            let project_pause = conn
-                .query_row(
-                    "SELECT paused_slug, paused_at FROM project_pause WHERE id = 1",
-                    [],
-                    |row| {
-                        Ok(ProjectPauseExportRow {
-                            paused_slug: row.get(0)?,
-                            paused_at: row.get(1)?,
-                        })
-                    },
-                )
-                .optional()?;
+                    // The two singleton tables are current-state snapshots,
+                    // not a time-ranged log — always included regardless of
+                    // `--since`/`--until`.
+                    use rusqlite::OptionalExtension;
+                    let project_current = conn
+                        .query_row(
+                            "SELECT project_slug, set_ts FROM project_current WHERE id = 1",
+                            [],
+                            |row| {
+                                Ok(ProjectCurrentExportRow {
+                                    project_slug: row.get(0)?,
+                                    set_ts: row.get(1)?,
+                                })
+                            },
+                        )
+                        .optional()?;
+                    let project_pause = conn
+                        .query_row(
+                            "SELECT paused_slug, paused_at FROM project_pause WHERE id = 1",
+                            [],
+                            |row| {
+                                Ok(ProjectPauseExportRow {
+                                    paused_slug: row.get(0)?,
+                                    paused_at: row.get(1)?,
+                                })
+                            },
+                        )
+                        .optional()?;
 
-            let sources = crate::sources::list_sources(&conn)?;
+                    let sources = crate::sources::list_sources(&conn)?;
+                    (file_events, project_sessions, project_current, project_pause, sources)
+                };
 
             let export = HistoryExport {
                 version: 2,
@@ -10382,7 +10482,14 @@ fn run_command(args: Args) -> anyhow::Result<()> {
             };
 
             let json = serde_json::to_string_pretty(&export)?;
-            std::fs::write(&filename, json)?;
+            if filename.as_os_str() == "-" {
+                use std::io::Write;
+                let mut out = std::io::stdout().lock();
+                out.write_all(json.as_bytes())?;
+                out.write_all(b"\n")?;
+            } else {
+                std::fs::write(&filename, json)?;
+            }
             eprintln!(
                 "Exported {} history entries, {} comments, {} file events, {} project \
                  sessions, {} sources to {}",
@@ -10395,7 +10502,11 @@ fn run_command(args: Args) -> anyhow::Result<()> {
             );
         }
         Commands::Import { filename } => {
-            let json = std::fs::read_to_string(&filename)?;
+            let json = if filename.as_os_str() == "-" {
+                std::io::read_to_string(std::io::stdin())?
+            } else {
+                std::fs::read_to_string(&filename)?
+            };
             let export: HistoryExport = serde_json::from_str(&json)?;
 
             if export.version != 1 && export.version != 2 {
@@ -10403,7 +10514,8 @@ fn run_command(args: Args) -> anyhow::Result<()> {
             }
 
             let comments_upserted = import_comments(&conn, &export.comments)?;
-            let (imported, updated) = import_history_rows(&conn, &export.history)?;
+            let (imported, updated) =
+                import_history_rows(&conn, &export.history, &crate::util::local_host_label())?;
             let file_events_imported = import_file_events(&conn, &export.file_events)?;
             let sessions_imported = import_project_sessions(&conn, &export.project_sessions)?;
             import_project_current(&conn, export.project_current.as_ref())?;
