@@ -702,6 +702,58 @@
         assert!(export.exported_at.is_some());
     }
 
+    fn comment_of(conn: &Connection, command: &str) -> String {
+        conn.query_row(
+            "SELECT comment FROM command_comments WHERE command = ?1",
+            [command],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// `sync`'s import: a comment edited here survives, through both
+    /// the `comments` list and the comment each history row repeats,
+    /// while a command with no comment here still gets the peer's.
+    #[test]
+    fn apply_import_keep_comments_never_replaces_a_local_comment() {
+        let conn = import_test_db();
+        conn.execute(
+            "INSERT INTO command_comments (command, comment) VALUES ('make', 'edited here')",
+            [],
+        )
+        .unwrap();
+        let export = HistoryExport {
+            version: 2,
+            exported_at: None,
+            exported_by: None,
+            history: vec![HistoryExportRow {
+                comment: Some("peer text".to_string()),
+                ..export_row("make", "/src", "s")
+            }],
+            comments: vec![
+                CommentExportRow {
+                    command: "make".to_string(),
+                    comment: "peer text".to_string(),
+                },
+                CommentExportRow {
+                    command: "ls".to_string(),
+                    comment: "list".to_string(),
+                },
+            ],
+            file_events: vec![],
+            project_sessions: vec![],
+            project_current: None,
+            project_pause: None,
+            sources: vec![],
+        };
+        apply_import(&conn, &export, "here", true).unwrap();
+        assert_eq!(comment_of(&conn, "make"), "edited here");
+        assert_eq!(comment_of(&conn, "ls"), "list");
+
+        apply_import(&conn, &export, "here", false).unwrap();
+        assert_eq!(comment_of(&conn, "make"), "peer text", "a plain import still replaces");
+    }
+
     #[test]
     fn parse_time_bound_accepts_epoch_and_ages() {
         assert_eq!(parse_time_bound_at("1700000000", 0), Ok(1_700_000_000));
@@ -781,6 +833,7 @@
                 command: "never-run-command".to_string(),
                 comment: "RUST".to_string(),
             }],
+            false,
         )
         .unwrap();
         assert_eq!(upserted, 1);
@@ -803,6 +856,7 @@
                 command: "ls -la".to_string(),
                 comment: "first".to_string(),
             }],
+            false,
         )
         .unwrap();
         import_comments(
@@ -811,6 +865,7 @@
                 command: "ls -la".to_string(),
                 comment: "second".to_string(),
             }],
+            false,
         )
         .unwrap();
         let stored: String = conn

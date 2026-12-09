@@ -252,8 +252,13 @@ smarthistory sync laptop --pull-only   # or --push-only
 - Every entry remembers which machine it ran on (`history.host`, empty for
   this machine). Hosts are named by the first part of their hostname; set
   `SMARTHISTORY_HOST` on machines whose hostname isn't stable or unique.
-- Deleting an entry doesn't delete it on other machines, and the next sync
-  may bring it back.
+- Comments are added where a command has none yet, but a comment already on
+  a machine is never replaced, so an edited comment doesn't spread.
+- Deleting an entry or a comment doesn't delete it on other machines, and the
+  next sync may bring it back.
+- A plain `sync` after a narrower `--since` still picks up from the last full
+  sync. Two machines with the same host name are refused (set
+  `SMARTHISTORY_HOST` on one of them).
 
 ### TUI subcommand options
 

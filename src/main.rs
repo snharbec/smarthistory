@@ -862,6 +862,10 @@ enum Commands {
     Import {
         /// Path to the input JSON file, or `-` for stdin.
         filename: PathBuf,
+        /// Don't replace comments that commands already have here; only
+        /// add comments for commands without one. Used by `sync`.
+        #[arg(long)]
+        keep_comments: bool,
     },
     /// One-time migration: shorten every stored directory to `~` form.
     ///
@@ -6419,13 +6423,24 @@ fn time_range_clause(column: &str, since: Option<i64>, until: Option<i64>) -> Ti
 /// `import_history_rows` there's no meaningful insert-vs-update
 /// distinction to report here since a comment overwrite is a normal,
 /// expected outcome of re-importing the same export).
-fn import_comments(conn: &Connection, comments: &[CommentExportRow]) -> anyhow::Result<usize> {
+/// With `keep_existing`, only adds comments for commands that have
+/// none here yet. Comments carry no modified time, so `sync` can't
+/// tell which side's text is newer; keeping the local one means an
+/// edit made here is never overwritten.
+fn import_comments(
+    conn: &Connection,
+    comments: &[CommentExportRow],
+    keep_existing: bool,
+) -> anyhow::Result<usize> {
+    let sql = if keep_existing {
+        "INSERT INTO command_comments (command, comment) VALUES (?1, ?2) \
+         ON CONFLICT (command) DO NOTHING"
+    } else {
+        "INSERT INTO command_comments (command, comment) VALUES (?1, ?2) \
+         ON CONFLICT (command) DO UPDATE SET comment = excluded.comment"
+    };
     for c in comments {
-        conn.execute(
-            "INSERT INTO command_comments (command, comment) VALUES (?1, ?2) \
-             ON CONFLICT (command) DO UPDATE SET comment = excluded.comment",
-            params![c.command, c.comment],
-        )?;
+        conn.execute(sql, params![c.command, c.comment])?;
     }
     Ok(comments.len())
 }
@@ -6877,19 +6892,38 @@ struct ImportStats {
     sources: usize,
 }
 
-/// Merge `export` into the database in one transaction.
+/// Merge `export` into the database in one transaction. With
+/// `keep_comments`, a comment already here is never replaced (see
+/// [`import_comments`]).
 fn apply_import(
     conn: &Connection,
     export: &HistoryExport,
     local_host: &str,
+    keep_comments: bool,
 ) -> anyhow::Result<ImportStats> {
     if export.version != 1 && export.version != 2 {
         anyhow::bail!("Unsupported export version {}; expected 1 or 2", export.version);
     }
     let now = chrono::Utc::now().timestamp();
     let tx = conn.unchecked_transaction()?;
-    let comments = import_comments(&tx, &export.comments)?;
-    let (imported, updated) = import_history_rows(&tx, &export.history, local_host, now)?;
+    let comments = import_comments(&tx, &export.comments, keep_comments)?;
+    // Each history row repeats its command's comment (for exports that
+    // predate `comments`), and `import_history_rows` overwrites with it.
+    let stripped: Vec<HistoryExportRow>;
+    let history = if keep_comments {
+        stripped = export
+            .history
+            .iter()
+            .map(|row| HistoryExportRow {
+                comment: None,
+                ..row.clone()
+            })
+            .collect();
+        &stripped
+    } else {
+        &export.history
+    };
+    let (imported, updated) = import_history_rows(&tx, history, local_host, now)?;
     let file_events = import_file_events(&tx, &export.file_events)?;
     let project_sessions = import_project_sessions(&tx, &export.project_sessions)?;
     import_project_current(&tx, export.project_current.as_ref())?;
@@ -10678,14 +10712,22 @@ fn run_command(args: Args) -> anyhow::Result<()> {
                 filename.display()
             );
         }
-        Commands::Import { filename } => {
+        Commands::Import {
+            filename,
+            keep_comments,
+        } => {
             let json = if filename.as_os_str() == "-" {
                 std::io::read_to_string(std::io::stdin())?
             } else {
                 std::fs::read_to_string(&filename)?
             };
             let export: HistoryExport = serde_json::from_str(&json)?;
-            let stats = apply_import(&conn, &export, &crate::util::local_host_label())?;
+            let stats = apply_import(
+                &conn,
+                &export,
+                &crate::util::local_host_label(),
+                keep_comments,
+            )?;
             eprintln!(
                 "Imported {} new entries, updated {} existing entries, {} comments, {} new \
                  file events, {} new project sessions, {} sources from {}",

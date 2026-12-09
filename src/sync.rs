@@ -19,7 +19,10 @@ use std::process::{Command, Stdio};
 use anyhow::Context;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::{ExportOptions, HistoryExport, apply_import, build_export, parse_time_bound};
+use crate::{
+    ExportOptions, HistoryExport, apply_import, build_export, parse_time_bound,
+    parse_time_bound_at,
+};
 
 /// Seconds a stored position is moved back before it's used, so a row
 /// whose write committed just after the last export started isn't
@@ -117,6 +120,31 @@ fn start_from(since: Option<&str>, position: Option<i64>) -> Option<String> {
     }
 }
 
+/// Whether a run may store its export time as the new position. Always
+/// without `--since`, and the first time; otherwise only when `--since`
+/// reached back at least to the stored position, since a narrower
+/// window would make later syncs skip what lies between the two.
+/// `exporter_now` is the export time, on the clock that `--since` was
+/// measured on.
+fn may_store_position(since: Option<&str>, stored: Option<i64>, exporter_now: i64) -> bool {
+    match (since, stored) {
+        (Some(since), Some(stored)) => {
+            parse_time_bound_at(since, exporter_now).is_ok_and(|start| start <= stored)
+        }
+        _ => true,
+    }
+}
+
+/// The error for two machines that export under the same host label:
+/// each would take the other's commands for its own and skip them.
+fn same_host_error(host: &str, label: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{host} reports the same host name as this machine ({label}), so neither could tell \
+         the other's commands from its own; set SMARTHISTORY_HOST to a different name on one \
+         of them"
+    )
+}
+
 /// The program and leading arguments to run instead of plain `ssh`.
 fn ssh_program() -> Vec<String> {
     let custom: Vec<String> = std::env::var(SSH_ENV)
@@ -175,8 +203,15 @@ fn run_remote(host: &str, remote: &str, input: Option<&[u8]>) -> anyhow::Result<
 }
 
 pub(crate) fn sync(conn: &Connection, host: &str, opts: &SyncOptions) -> anyhow::Result<()> {
+    // ssh would read it as an option.
+    if host.is_empty() || host.starts_with('-') {
+        anyhow::bail!("not a host name: {host:?}");
+    }
     let local_host = crate::util::local_host_label();
     let mut state = load_peer(conn, host)?;
+    if !local_host.is_empty() && state.peer_host.as_deref() == Some(local_host.as_str()) {
+        return Err(same_host_error(host, &local_host));
+    }
     let quote = crate::util::shell_quote;
 
     if opts.pull {
@@ -195,12 +230,22 @@ pub(crate) fn sync(conn: &Connection, host: &str, opts: &SyncOptions) -> anyhow:
         let export: HistoryExport = serde_json::from_slice(&reply).with_context(|| {
             format!("{host} didn't answer with a smarthistory export (is it up to date there?)")
         })?;
-        let stats = apply_import(conn, &export, &local_host)?;
+        if let Some(peer) = export.exported_by.as_deref()
+            && !local_host.is_empty()
+            && crate::util::host_label(peer) == local_host
+        {
+            return Err(same_host_error(host, &local_host));
+        }
+        // Keep this machine's comments: without a modified time there's
+        // no telling which side's text is newer.
+        let stats = apply_import(conn, &export, &local_host, true)?;
+        if export.exported_by.is_some() {
+            state.peer_host = export.exported_by.clone();
+        }
         match export.exported_at {
             Some(at) => {
-                save_pulled(conn, host, at, export.exported_by.as_deref())?;
-                if export.exported_by.is_some() {
-                    state.peer_host = export.exported_by.clone();
+                if may_store_position(opts.since.as_deref(), state.pulled_until, at) {
+                    save_pulled(conn, host, at, export.exported_by.as_deref())?;
                 }
             }
             None => eprintln!(
@@ -232,9 +277,11 @@ pub(crate) fn sync(conn: &Connection, host: &str, opts: &SyncOptions) -> anyhow:
             &local_host,
         )?;
         let json = serde_json::to_vec(&export)?;
-        let remote = format!("{} import -", opts.remote_command);
+        let remote = format!("{} import - --keep-comments", opts.remote_command);
         run_remote(host, &remote, Some(&json))?;
-        if let Some(at) = export.exported_at {
+        if let Some(at) = export.exported_at
+            && may_store_position(opts.since.as_deref(), state.pushed_until, at)
+        {
             save_pushed(conn, host, at)?;
         }
         eprintln!("Pushed to {host}: {} entries", export.history.len());
