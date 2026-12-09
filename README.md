@@ -217,11 +217,48 @@ smarthistory config list               # print all config values
 smarthistory config check              # validate the config file
 smarthistory check [--prefix <char>]   # health-check prefix modes (--prefix to check one)
 smarthistory import-atuin              # import from atuin
+smarthistory export FILE|- [--since 7d] [--history-only] [--no-output]  # JSON backup (- = stdout)
+smarthistory import FILE|-             # merge an export back in (- = stdin)
+smarthistory sync HOST [--since 7d]    # exchange history with another machine over ssh (see below)
 smarthistory update                    # normalize stored directory paths
 smarthistory ask <question>            # ask the LLM a question from the console (see below)
 smarthistory comments list|add|delete  # manage comment-expansion entries
 smarthistory shell-server [--status|--stop]  # persistent server for the zsh hooks (auto-started by init zsh)
 ```
+
+### Syncing history between machines
+
+`smarthistory sync HOST` exchanges command history with another machine over
+`ssh`: it fetches what changed on HOST since the last sync with it, then sends
+what changed here. smarthistory must be installed on HOST too.
+
+```bash
+smarthistory sync laptop               # everything new since the last sync
+smarthistory sync laptop --since 7d    # just the last week (e.g. the first time)
+smarthistory sync laptop --pull-only   # or --push-only
+```
+
+- HOST goes to `ssh` unchanged, so `~/.ssh/config` aliases work. Set
+  `SMARTHISTORY_SSH` to run something else, e.g. `ssh -o BatchMode=yes` for a
+  cron or launchd job, which is how to keep machines in sync continuously.
+- If `smarthistory` isn't on the PATH of a non-interactive ssh shell on HOST,
+  pass `--remote-command ~/.cargo/bin/smarthistory`.
+- The first sync with a host sends the whole history unless `--since` limits
+  it. Syncing again is always safe: entries are merged, never duplicated, and
+  the newest run of a command wins.
+- Only command history and comments are exchanged. Captured output stays
+  behind unless you pass `--with-output`; time tracking and source
+  directories always stay on their own machine.
+- Every entry remembers which machine it ran on (`history.host`, empty for
+  this machine). Hosts are named by the first part of their hostname; set
+  `SMARTHISTORY_HOST` on machines whose hostname isn't stable or unique.
+- Comments are added where a command has none yet, but a comment already on
+  a machine is never replaced, so an edited comment doesn't spread.
+- Deleting an entry or a comment doesn't delete it on other machines, and the
+  next sync may bring it back.
+- A plain `sync` after a narrower `--since` still picks up from the last full
+  sync. Two machines with the same host name are refused (set
+  `SMARTHISTORY_HOST` on one of them).
 
 ### TUI subcommand options
 

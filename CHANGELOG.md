@@ -75,6 +75,24 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- History rows now record the machine they came from: a new `history.host`
+  column is empty for commands run on this machine and set by `import` for
+  commands exported elsewhere. `export` writes it, so exports from two
+  machines can be merged in either direction.
+- `export -` writes to stdout and `import -` reads stdin, so history can be
+  piped between machines: `smarthistory export - --since 7d --history-only |
+  ssh HOST smarthistory import -`.
+- `export --since`/`--until` also accept an age such as `7d` or `12h`.
+- `smarthistory sync HOST [--since 7d]` exchanges command history with
+  another machine over ssh, sending only what changed since the last sync
+  with it in each direction. `--pull-only`/`--push-only`, `--with-output`,
+  `--remote-command`; `SMARTHISTORY_SSH` replaces the ssh command and
+  `SMARTHISTORY_HOST` overrides this machine's name.
+- `export --changed-since` (rows run or imported here since then) and
+  `export --exclude-host` (leave out one machine's rows).
+- `export --history-only` leaves out time tracking and source directories
+  (they describe one machine); `export --no-output` leaves out captured
+  output.
 - `tui.style=modern|classic` (default `modern`): a lighter TUI. Single top
   rules instead of rounded boxes, the view as a chip in a one-line prompt, a
   thin scrollbar, `…` for overflowing rows, per-mode Details, tree connectors
@@ -185,6 +203,11 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- `import` no longer moves a command back in time: when a command is already
+  in the database, the newer of the two timestamps wins, and the exit code
+  only changes with it. Importing the same file twice, or two files in either
+  order, gives the same result. Its "updated" count now only counts entries that
+  actually changed.
 - TUI: timestamps are shown in local time instead of UTC.
 - TUI: the `|` worktree picker is wider and shows when you last worked in each
   worktree (newest command in it or below it, not counting nested worktrees)

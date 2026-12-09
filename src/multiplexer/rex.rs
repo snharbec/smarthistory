@@ -361,18 +361,6 @@ pub(crate) fn pick_hosts(reply: &str, selection: &HostSelection, this_machine: &
     picked.into_iter().map(|(_, label)| label).collect()
 }
 
-/// This machine's hostname, or empty when it can't be read.
-fn local_hostname() -> String {
-    let mut buf = [0u8; 256];
-    // SAFETY: `buf` is a valid, writable buffer of the length passed.
-    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
-    if rc != 0 {
-        return String::new();
-    }
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    String::from_utf8_lossy(&buf[..end]).into_owned()
-}
-
 /// The remote hosts to include, from `rex.hosts` and `rex hosts --json`.
 fn remote_hosts() -> Vec<String> {
     let selection = parse_host_selection(&crate::Config::load().rex_hosts());
@@ -380,7 +368,7 @@ fn remote_hosts() -> Vec<String> {
         return Vec::new();
     }
     rex_run(&["hosts", "--json"])
-        .map(|reply| pick_hosts(&reply, &selection, &local_hostname()))
+        .map(|reply| pick_hosts(&reply, &selection, &crate::util::local_hostname()))
         .unwrap_or_default()
 }
 
