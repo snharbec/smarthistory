@@ -1294,7 +1294,12 @@ pub(crate) fn host_label(hostname: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// [`host_label`] of this machine.
+/// [`host_label`] of this machine: of `$SMARTHISTORY_HOST` when set
+/// (for machines whose hostname isn't stable or isn't unique),
+/// otherwise of the system hostname.
 pub(crate) fn local_host_label() -> String {
-    host_label(&local_hostname())
+    match std::env::var("SMARTHISTORY_HOST") {
+        Ok(name) if !name.trim().is_empty() => host_label(&name),
+        _ => host_label(&local_hostname()),
+    }
 }

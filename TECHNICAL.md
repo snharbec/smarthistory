@@ -752,6 +752,11 @@ smarthistory clean [QUERY] [--directory <dir>] [--session] [--exit-code OK|ERROR
 smarthistory next  <COMMAND> [--limit N] [--directory <dir>] [--session]
 smarthistory tui   [--mode SESS|DIR|GLOBAL] [--prefix <char>] [QUERY]
 smarthistory import-atuin
+smarthistory export <FILE|-> [--since T] [--until T] [--changed-since T] [--exclude-host H]
+                     [--history-only] [--no-output]
+smarthistory import <FILE|->
+smarthistory sync  <HOST> [--since T] [--push-only|--pull-only] [--with-output]
+                     [--remote-command CMD]
 smarthistory init  zsh
 smarthistory project report [--day <YYYY-MM-DD>|today|yesterday] [--project <slug>] [--min-duration <secs>]
 smarthistory project select <slug>
@@ -765,6 +770,17 @@ smarthistory ask <question>
 smarthistory comments list|add|delete
 ```
 
+- `sync HOST` is `ssh HOST smarthistory export - --history-only --no-output
+  --changed-since <pos> --exclude-host <this host> | smarthistory import -`,
+  then the same the other way round (`src/sync.rs`). Rows are identified by
+  `(command, directory, session_id)`; on a match the newer `timestamp` wins
+  and `history.changed_at` records when an import changed a row here, so
+  `--changed-since` also finds rows relayed from a third machine. The
+  per-peer positions live in `sync_peers` and are the `exported_at` of the
+  last export each way, on the exporting machine's clock, so the two
+  machines' clocks are never compared. `history.host` is NULL for rows run
+  on this machine and the origin's host label otherwise; `--exclude-host`
+  keeps a machine from being sent its own rows.
 - `search` and `select` are similar; `select` exists primarily as a hook for
   `fzf` and returns up to 1000 rows. `--session` is a boolean flag — when set,
   the current `$SMART_HISTORY_SESSION` env var is used as the filter.
