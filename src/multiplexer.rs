@@ -1061,9 +1061,24 @@ fn tmux_run(args: &[&str]) -> Option<Vec<u8>> {
 /// `timeout_ms`. `None` on spawn failure or timeout. Shared by the
 /// tmux and Rex backends.
 fn run_bounded(program: &str, args: &[&str], timeout_ms: u64) -> Option<Vec<u8>> {
+    run_bounded_without(program, args, timeout_ms, &[])
+}
+
+/// [`run_bounded`] with the environment variables in `unset` removed
+/// from the child's environment.
+fn run_bounded_without(
+    program: &str,
+    args: &[&str],
+    timeout_ms: u64,
+    unset: &[&str],
+) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    let mut child = match Command::new(program)
+    let mut command = Command::new(program);
+    for var in unset {
+        command.env_remove(var);
+    }
+    let mut child = match command
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

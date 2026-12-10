@@ -135,9 +135,26 @@ without output).
 
 Set `rex.hosts=all` (or a comma-separated list of `rex hosts` labels) and the
 `*` view also lists the sessions on your other Rex hosts. The snapshot script
-runs once per host through `rex -S HOST`, all hosts in parallel; a host that
-doesn't answer within `REX_PROBE_TIMEOUT_MS` is left out of the list.
+runs once per host through `rex -S HOST`.
 
+Over ssh one such call can take seconds, so the shell server's
+[monitor](shell-server.md#background-multiplexer-monitor) asks the hosts in the
+background: one thread per host, every 3 s, waiting up to
+`REX_REMOTE_TIMEOUT_MS` (default 10000) for an answer. A host that doesn't
+answer is asked again after a pause that doubles up to 60 s. Its last good
+snapshot stays in the list for 60 s. Every snapshot the monitor writes contains
+the latest remote rows, and the TUI takes them from there. It asks the hosts
+itself only when no monitor is running, all in parallel and waiting up to
+`REX_PROBE_TIMEOUT_MS` (default 2000).
+
+Each `rex -S` call over ssh opens a new connection unless ssh reuses one. With
+`ControlMaster auto`, `ControlPath ~/.ssh/cm-%C` and `ControlPersist 10m` for
+the host in `~/.ssh/config`, a call takes about a tenth of a second instead of
+one to two.
+
+- The probes run without `$REX_BLOCK` / `$REX_SESSION`. A shell server keeps
+  the values of the terminal it was started from, and after that terminal is
+  closed `rex` would refuse every call ("block target default is ambiguous").
 - Labels that name one machine (`lphar` and `har@lphar`, same endpoint) are
   asked once, under the shortest label. A host that is this machine (by
   hostname) is skipped.

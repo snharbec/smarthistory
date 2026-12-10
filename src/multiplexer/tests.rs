@@ -1188,3 +1188,17 @@
         assert_eq!(ws.len(), 2);
         assert!(ws[1].focused && ws[1].id == "w2" && ws[1].label == "b");
     }
+
+#[test]
+fn run_bounded_without_drops_the_named_variables() {
+    // SAFETY: tests in this binary don't read this variable concurrently.
+    unsafe { std::env::set_var("SMARTHISTORY_TEST_DROPPED", "set") };
+    let out = super::run_bounded_without(
+        "sh",
+        &["-c", "echo ${SMARTHISTORY_TEST_DROPPED-unset}"],
+        5_000,
+        &["SMARTHISTORY_TEST_DROPPED"],
+    )
+    .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out).trim(), "unset");
+}
