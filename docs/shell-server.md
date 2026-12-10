@@ -67,6 +67,9 @@ the socket:
   `tmux` / `herdr`. `*` then does one live fetch in the background and swaps it
   in if anything changed. A snapshot older than 6 s is ignored and the TUI
   fetches live, the same as without a server.
+  On Rex with [`rex.hosts`](configuration.md#rexhosts) set, the monitor also
+  polls the remote hosts in the background and adds their latest sessions to
+  every snapshot (see [Remote hosts](multiplexer.md#remote-hosts)).
 - **`herdr-focus.json`**: herdr's workspace focus history, most recent first,
   recorded from herdr's `workspace_focused` events.
   [`smarthistory last-session`](multiplexer.md#switching-back-smarthistory-last-session)

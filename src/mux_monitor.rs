@@ -88,6 +88,12 @@ fn run(dir: &Path, parent: libc::pid_t) {
     }
     #[cfg(not(feature = "herdr"))]
     drop(refresh_tx);
+    // Remote Rex hosts answer in seconds (over ssh), so they are polled
+    // in the background and every snapshot below takes their latest
+    // result instead of waiting.
+    if settings.enabled && settings.kind == MultiplexerKind::Rex {
+        crate::multiplexer::rex::start_remote_refresher();
+    }
     let mut last_reload = Instant::now();
     let mut last_snapshot: Option<Instant> = None;
     loop {

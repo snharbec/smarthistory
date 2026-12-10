@@ -25,7 +25,10 @@
 //! With `rex.hosts=all` (or a list of host labels) the `*` panes view
 //! also lists the sessions of the user's other Rex hosts (`rex hosts`):
 //! the same snapshot script runs once per host through `rex -S HOST`,
-//! in parallel. Ids from a remote host carry the host's label in front
+//! in parallel. The shell server's monitor polls each host in a thread
+//! of its own and keeps the last good result ([`start_remote_refresher`]);
+//! the TUI takes the remote rows from the monitor's cache instead of
+//! waiting on ssh. Ids from a remote host carry the host's label in front
 //! (`lphar/block:…`, see [`qualify`]), so every staged command and
 //! `smarthistory rex ...` helper knows where to send its `rex` calls
 //! without any extra state. Only the panes list goes remote: the
@@ -169,12 +172,32 @@ fn rex_run(args: &[&str]) -> Option<String> {
 
 /// [`rex_run`] against `host` (`rex -S HOST ...`), or this machine.
 fn rex_run_on(host: Option<&str>, args: &[&str]) -> Option<String> {
-    let timeout_ms: u64 = std::env::var("REX_PROBE_TIMEOUT_MS")
+    rex_run_within(host, args, env_ms("REX_PROBE_TIMEOUT_MS", 2000))
+}
+
+/// [`rex_run_on`] with an explicit timeout.
+///
+/// These are read-only probes that name their targets themselves, so
+/// they run without `$REX_BLOCK` / `$REX_SESSION`. A long-lived process
+/// (the shell server's monitor) keeps the values of the terminal it was
+/// started from; once that terminal is closed, every `rex` call that
+/// inherits them fails with "block target default is ambiguous".
+fn rex_run_within(host: Option<&str>, args: &[&str], timeout_ms: u64) -> Option<String> {
+    let out = super::run_bounded_without(
+        "rex",
+        &on_host(host, args),
+        timeout_ms,
+        &["REX_BLOCK", "REX_SESSION"],
+    )?;
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// A millisecond setting from the environment, or `default`.
+fn env_ms(var: &str, default: u64) -> u64 {
+    std::env::var(var)
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(2000);
-    let out = super::run_bounded("rex", &on_host(host, args), timeout_ms)?;
-    Some(String::from_utf8_lossy(&out).into_owned())
+        .unwrap_or(default)
 }
 
 /// `args` with `-S HOST` in front when `host` is given. Rex wants the
@@ -190,15 +213,19 @@ fn on_host<'a>(host: Option<&'a str>, args: &[&'a str]) -> Vec<&'a str> {
 
 /// Every block on `host` (`None`: this machine), with raw Rex ids.
 fn snapshot_host(host: Option<&str>) -> Vec<RexBlock> {
-    let mut blocks = rex_run_on(host, &["do", "-e", SNAPSHOT_LUA])
-        .map(|s| parse_snapshot(&s))
-        .unwrap_or_default();
+    fetch_host(host, env_ms("REX_PROBE_TIMEOUT_MS", 2000)).unwrap_or_default()
+}
+
+/// [`snapshot_host`] with an explicit timeout. `None` when the host
+/// didn't answer, so a caller can tell "no blocks" from "unreachable".
+fn fetch_host(host: Option<&str>, timeout_ms: u64) -> Option<Vec<RexBlock>> {
+    let mut blocks = parse_snapshot(&rex_run_within(host, &["do", "-e", SNAPSHOT_LUA], timeout_ms)?);
     if let Some(h) = host {
         for b in &mut blocks {
             b.host = h.to_string();
         }
     }
-    blocks
+    Some(blocks)
 }
 
 /// This machine's blocks.
@@ -206,26 +233,145 @@ fn snapshot_blocks() -> Vec<RexBlock> {
     snapshot_host(None)
 }
 
-/// This machine's blocks, then those of every remote host
-/// [`remote_hosts`] picks. Hosts are asked in parallel, so a host that
-/// doesn't answer costs one probe timeout, not one per host; its
-/// blocks are simply missing.
-fn snapshot_all_blocks() -> Vec<RexBlock> {
+/// Every remote host [`remote_hosts`] picks, asked live and in
+/// parallel, so a host that doesn't answer costs one probe timeout,
+/// not one per host; its blocks are simply missing.
+fn fetch_remote_blocks_now() -> Vec<RexBlock> {
     let hosts = remote_hosts();
-    if hosts.is_empty() {
-        return snapshot_blocks();
-    }
     std::thread::scope(|scope| {
-        let remote: Vec<_> = hosts
+        let handles: Vec<_> = hosts
             .iter()
             .map(|h| scope.spawn(move || snapshot_host(Some(h))))
             .collect();
-        let mut all = snapshot_blocks();
-        for handle in remote {
-            all.extend(handle.join().unwrap_or_default());
-        }
-        all
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
     })
+}
+
+/// The panes of the remote hosts, from the cheapest source that has
+/// them:
+///
+/// 1. In the shell server's monitor: the [`remote_refresher`]'s
+///    snapshots, which poll each host in the background.
+/// 2. Elsewhere (the TUI), the monitor's cache file when it is fresh:
+///    its rows with a host in their id. Asking every host again here
+///    would cost an ssh round trip (seconds) on every refresh.
+/// 3. Without a running monitor: every host, live.
+fn remote_panes() -> Vec<CurrentPaneInfo> {
+    if let Some(state) = REMOTE.get() {
+        let state = state.lock().unwrap_or_else(|e| e.into_inner());
+        return state.panes();
+    }
+    if let Some(cache) = crate::mux_state::read_fresh_panes(MultiplexerKind::Rex) {
+        return cache
+            .panes
+            .into_iter()
+            .filter(|p| split_target(&p.pane_id).0.is_some())
+            .collect();
+    }
+    fetch_remote_blocks_now().into_iter().map(block_to_pane).collect()
+}
+
+/// How long the refresher waits for one remote snapshot. Over ssh a
+/// fresh connection alone can take a second or two.
+fn remote_timeout_ms() -> u64 {
+    env_ms("REX_REMOTE_TIMEOUT_MS", 10_000)
+}
+
+/// Pause between two snapshots of one reachable host.
+const REMOTE_POLL: std::time::Duration = std::time::Duration::from_secs(3);
+/// Longest pause after failed snapshots (the pause doubles per failure).
+const REMOTE_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+/// A host's last good snapshot is shown this long after it stops
+/// answering, so one slow poll doesn't make its sessions blink out.
+const REMOTE_STALE: std::time::Duration = std::time::Duration::from_secs(60);
+/// How often the refresher re-reads `rex.hosts` and `rex hosts`.
+const REMOTE_HOSTS_RELOAD: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The refresher's results: per host, the last good snapshot.
+#[derive(Default)]
+struct RemoteState {
+    /// The hosts currently asked for, in [`remote_hosts`] order.
+    hosts: Vec<String>,
+    /// Host label -> (when it answered, its blocks).
+    snapshots: std::collections::HashMap<String, (std::time::Instant, Vec<RexBlock>)>,
+}
+
+impl RemoteState {
+    fn panes(&self) -> Vec<CurrentPaneInfo> {
+        self.hosts
+            .iter()
+            .filter_map(|h| self.snapshots.get(h))
+            .filter(|(at, _)| at.elapsed() <= REMOTE_STALE)
+            .flat_map(|(_, blocks)| blocks.iter().cloned().map(block_to_pane))
+            .collect()
+    }
+}
+
+static REMOTE: std::sync::OnceLock<std::sync::Mutex<RemoteState>> = std::sync::OnceLock::new();
+
+/// Start polling the remote hosts in the background, once per process.
+/// Called by the shell server's monitor, which then writes the result
+/// into the panes cache with every snapshot it takes; the TUI reads
+/// the remote rows from there (see [`remote_panes`]).
+///
+/// One thread per host, so an unreachable host (waiting out its
+/// timeout, then backing off) never delays the others.
+pub(crate) fn start_remote_refresher() {
+    let mut first = false;
+    REMOTE.get_or_init(|| {
+        first = true;
+        std::sync::Mutex::new(RemoteState::default())
+    });
+    if first {
+        std::thread::spawn(remote_refresher);
+    }
+}
+
+fn remote_refresher() {
+    let Some(state) = REMOTE.get() else { return };
+    loop {
+        let hosts = remote_hosts();
+        {
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+            for h in &hosts {
+                if !s.hosts.contains(h) {
+                    let host = h.clone();
+                    std::thread::spawn(move || poll_host(&host));
+                }
+            }
+            s.snapshots.retain(|h, _| hosts.contains(h));
+            s.hosts = hosts;
+        }
+        std::thread::sleep(REMOTE_HOSTS_RELOAD);
+    }
+}
+
+/// Snapshot `host` until it is no longer asked for.
+fn poll_host(host: &str) {
+    let Some(state) = REMOTE.get() else { return };
+    let mut pause = REMOTE_POLL;
+    loop {
+        let fetched = fetch_host(Some(host), remote_timeout_ms());
+        {
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+            if !s.hosts.iter().any(|h| h == host) {
+                s.snapshots.remove(host);
+                return;
+            }
+            match fetched {
+                Some(blocks) => {
+                    s.snapshots
+                        .insert(host.to_string(), (std::time::Instant::now(), blocks));
+                    pause = REMOTE_POLL;
+                }
+                None => pause = (pause * 2).min(REMOTE_BACKOFF_MAX),
+            }
+        }
+        std::thread::sleep(pause);
+    }
 }
 
 /// Put a remote host's label in front of a Rex id: `lphar/block:…`.
@@ -448,7 +594,10 @@ impl MultiplexerBackend for RexBackend {
     }
 
     fn snapshot_all_panes(&self) -> Vec<CurrentPaneInfo> {
-        snapshot_all_blocks().into_iter().map(block_to_pane).collect()
+        let mut panes: Vec<CurrentPaneInfo> =
+            snapshot_blocks().into_iter().map(block_to_pane).collect();
+        panes.extend(remote_panes());
+        panes
     }
 
     fn focus_command(&self, pane_id: &str) -> Option<String> {
@@ -1005,6 +1154,31 @@ mod tests {
             b.send_in_pane_command("har@lphar/block:x", "ls").unwrap(),
             "rex -S har@lphar send -b block:x ls && rex -S har@lphar send-key -b block:x enter"
         );
+    }
+
+    #[test]
+    fn remote_state_shows_listed_fresh_hosts_in_order() {
+        let now = std::time::Instant::now();
+        let mut b = block("session:a", "work", "window:1", "block:x", "/home/har");
+        b.host = "lphar".into();
+        let mut c = block("session:b", "ops", "window:2", "block:y", "/root");
+        c.host = "PROXMOX".into();
+        let mut state = RemoteState {
+            hosts: vec!["PROXMOX".into(), "lphar".into()],
+            ..Default::default()
+        };
+        state.snapshots.insert("lphar".into(), (now, vec![b]));
+        state.snapshots.insert("PROXMOX".into(), (now, vec![c]));
+        let ids: Vec<String> = state.panes().into_iter().map(|p| p.pane_id).collect();
+        assert_eq!(ids, ["PROXMOX/block:y", "lphar/block:x"]);
+        // A host no longer asked for is not shown.
+        state.hosts = vec!["lphar".into()];
+        assert_eq!(state.panes().len(), 1);
+        // Nor is a snapshot past REMOTE_STALE.
+        if let Some(old) = now.checked_sub(REMOTE_STALE + std::time::Duration::from_secs(1)) {
+            state.snapshots.get_mut("lphar").unwrap().0 = old;
+            assert!(state.panes().is_empty());
+        }
     }
 
     #[test]
