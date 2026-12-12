@@ -38,8 +38,11 @@ pub struct QueryTokens {
 /// - tokens with a leading `@` go to `languages`,
 /// - everything else goes to `terms`.
 ///
-/// An empty `@lang` token (`@`) is silently dropped. Multiple
-/// languages may be supplied; callers that only support one
+/// An empty `@lang` token (`@`) is silently dropped. A `@lang`
+/// token is normalized through [`canonical_language`], so a file
+/// extension (`@md`, `@rs`, `@py`) or a differently-cased name
+/// (`@Rust`) resolves to the same language name as `@markdown` /
+/// `@rust`. Multiple languages may be supplied; callers that only support one
 /// (e.g. tags mode, which uses the first for extension filtering
 /// and preview highlighting) should pick the first entry.
 pub fn parse_query_tokens(pattern: &str) -> QueryTokens {
@@ -52,13 +55,29 @@ pub fn parse_query_tokens(pattern: &str) -> QueryTokens {
             out.globs.push(tok.to_string());
         } else if let Some(lang) = tok.strip_prefix('@') {
             if !lang.is_empty() {
-                out.languages.push(lang.to_string());
+                out.languages.push(canonical_language(lang));
             }
         } else {
             out.terms.push(tok.to_string());
         }
     }
     out
+}
+
+/// Resolve a user-typed `@lang` token to the canonical language
+/// name used by [`extensions_for_language`] / [`language_for_path`]:
+/// a known name is kept (lowercased), a known file extension maps to
+/// its language (`md` -> `markdown`, `rs` -> `rust`), and anything
+/// else is returned lowercased unchanged — callers already treat an
+/// unrecognized language as "no constraint".
+pub fn canonical_language(lang: &str) -> String {
+    let lower = lang.to_ascii_lowercase();
+    if extensions_for_language(&lower).is_some() {
+        return lower;
+    }
+    language_for_path(Path::new(&format!("x.{lower}")))
+        .map(str::to_string)
+        .unwrap_or(lower)
 }
 
 /// Whether the active TUI theme (light vs dark) — read from the
@@ -442,6 +461,13 @@ mod tests {
     fn parse_query_tokens_empty_input() {
         let q = parse_query_tokens("");
         assert!(q.terms.is_empty() && q.globs.is_empty() && q.languages.is_empty());
+    }
+
+    #[test]
+    fn parse_query_tokens_maps_extension_to_language() {
+        let q = parse_query_tokens("todo @md @RS @Python @nope");
+        assert_eq!(q.languages, vec!["markdown", "rust", "python", "nope"]);
+        assert_eq!(q.terms, vec!["todo"]);
     }
 
     #[test]

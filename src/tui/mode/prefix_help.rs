@@ -263,7 +263,7 @@ fn ag_lines() -> Vec<Line<'static>> {
         blank(),
         token_row("word".into(), "every line containing `word` in any text file under cwd"),
         token_row("*.rs".into(), "glob restricting which files are searched"),
-        token_row("@lang".into(), "restrict to a file type, e.g. @rust"),
+        token_row("@lang".into(), "restrict to a file type, e.g. @rust, @markdown or @md"),
         blank(),
         text("  Empty query (bare ,) returns nothing — needs at least one search term."),
     ]
