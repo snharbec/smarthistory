@@ -1793,6 +1793,18 @@ pub(crate) struct App {
     /// time, so the cache TTL is short (~750ms)
     /// rather than "until process exit".
     pane_preview_cache: Option<std::collections::HashMap<String, std::time::Instant>>,
+    /// Background `read_pane` calls for the `*` preview, so a slow
+    /// read (a remote Rex host over ssh) never blocks the UI. Each
+    /// thread sends `(pane id, text)`; `process_pane_previews` drains
+    /// the channel on every tick. `None` until the first read.
+    #[allow(clippy::type_complexity)]
+    pane_preview_channel: Option<(
+        mpsc::Sender<(String, Option<String>)>,
+        mpsc::Receiver<(String, Option<String>)>,
+    )>,
+    /// Pane ids whose preview read is still running: at most one read
+    /// per pane at a time.
+    pane_preview_inflight: std::collections::HashSet<String>,
     /// Cached home-prefix list
     /// for path
     /// normalization
@@ -3248,6 +3260,27 @@ impl App {
         if self.is_panes_query() {
             crate::tui::mode::panes::refresh_session_panes(self);
             self.refetch_panes_rows_keep_previews();
+        }
+    }
+
+    /// Drain the background preview reads started by
+    /// `panes::ensure_selected_context` and put each text on its
+    /// pane's rows. Called from the run loop tick.
+    fn process_pane_previews(&mut self) {
+        let Some((_, rx)) = self.pane_preview_channel.as_ref() else {
+            return;
+        };
+        let done: Vec<(String, Option<String>)> = rx.try_iter().collect();
+        for (pane_id, text) in done {
+            self.pane_preview_inflight.remove(&pane_id);
+            // The read window counts from when the answer came, so a
+            // slow host isn't asked again right away.
+            self.pane_preview_cache
+                .get_or_insert_with(std::collections::HashMap::new)
+                .insert(pane_id.clone(), std::time::Instant::now());
+            if let Some(text) = text {
+                crate::tui::mode::panes::apply_pane_preview(self, &pane_id, &text);
+            }
         }
     }
 
@@ -5642,6 +5675,8 @@ impl App {
             // allocation until the first `*`-mode
             // preview is actually requested.
             pane_preview_cache: None,
+            pane_preview_channel: None,
+            pane_preview_inflight: std::collections::HashSet::new(),
             // Multiplexer backend
             // (tmux / herdr).
             // The staging layer
@@ -13583,6 +13618,7 @@ fn run_loop(
         // current snapshot.
         app.process_pane_cmdlines();
         app.process_live_panes();
+        app.process_pane_previews();
         if app.process_source_job() {
             return Ok(());
         }
