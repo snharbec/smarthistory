@@ -1863,7 +1863,10 @@ fn last_ssh_connection_timestamp(app: &App, ssh_command: &str) -> i64 {
 ///
 /// Behavior by row kind:
 /// - `mode == "pane"`: read the pane's last 50 visible
-///   lines via `app.multiplexer.read_pane(pane_id, 50)`.
+///   lines via `read_pane(pane_id, 50)`, in a background
+///   thread for a real backend so a slow read (a remote
+///   Rex host over ssh) never blocks the UI; the result
+///   arrives through `App::process_pane_previews`.
 ///   The pane id is in `row.session_id`. On success, the
 ///   text is stored verbatim in `row.preview`; on failure
 ///   (tmux backend, daemon down, `pane_not_found`, or
@@ -1930,64 +1933,60 @@ pub(crate) fn ensure_selected_context(app: &mut App) {
         .map(|t| now.duration_since(t) < Duration::from_millis(750))
         .unwrap_or(false);
 
-    if !fresh {
-        let preview_text = app.multiplexer.read_pane(&pane_id, 50);
-        // Update the memoization timestamp even on
-        // failure so a transient daemon blip doesn't
-        // trigger a tight retry loop on every
-        // keystroke.
-        let cache = app
-            .pane_preview_cache
-            .get_or_insert_with(HashMap::new);
-        cache.insert(cache_key, now);
-        // For panes mode, `build_merged_rows` is a
-        // straight clone of `self.rows` (no dedup, no
-        // labeled injection — see the panes-mode
-        // comment in `build_merged_rows`). So the
-        // row index is identical between `self.rows`
-        // and `self.merged_rows`. We MUST write the
-        // preview to BOTH so a subsequent
-        // `build_merged_rows` rebuild doesn't wipe
-        // the preview (the typical case: a pane
-        // cmdline background-thread update arrives
-        // and `process_pane_cmdlines` calls
-        // `self.rows = self.fetch()` + `self.merged_rows
-        // = self.build_merged_rows()`; the new
-        // `self.rows` has empty previews, and the
-        // rebuild clones them into `merged_rows`).
-        //
-        // Writing to both indexes keeps the preview
-        // alive across cmdline updates and across
-        // every other rebuild path. The earlier code
-        // only wrote to `merged_rows` and so the
-        // preview appeared to "toggle": it was
-        // visible for one frame after a selection
-        // change (the write beat the next
-        // `process_pane_cmdlines` tick), then was
-        // wiped by the next rebuild, then
-        // re-populated by the next
-        // `ensure_selected_context` call, ad
-        // infinitum.
-        if let Some(text) = preview_text {
-            let preview: String = text
-                .lines()
-                .take(crate::tui::SOURCE_CONTEXT_LINES)
-                .collect::<Vec<_>>()
-                .join("\n");
-            if let Some(row) = app.rows.get_mut(idx)
-                && row.preview != preview {
-                    row.preview = preview.clone();
-                }
-            if let Some(row) = app.merged_rows.get_mut(idx)
-                && row.preview != preview {
-                    row.preview = preview;
-                }
-        } else {
-            // Empty / unavailable: keep any existing
-            // preview on both copies (so a transient
-            // failure doesn't blank a successful
-            // read). Don't write empty strings —
-            // they'd clobber a previously-good read.
+    if fresh || app.pane_preview_inflight.contains(&pane_id) {
+        return;
+    }
+    // Update the memoization timestamp even on failure so a
+    // transient daemon blip doesn't trigger a tight retry loop on
+    // every keystroke.
+    app.pane_preview_cache
+        .get_or_insert_with(HashMap::new)
+        .insert(cache_key, now);
+    match app.multiplexer.kind() {
+        // A real backend: read in the background. A remote Rex pane
+        // is a `rex -S HOST capture` over ssh, which takes seconds;
+        // the UI keeps the row's previous preview until the answer
+        // arrives (`App::process_pane_previews`).
+        Some(kind) => {
+            let tx = app
+                .pane_preview_channel
+                .get_or_insert_with(std::sync::mpsc::channel)
+                .0
+                .clone();
+            app.pane_preview_inflight.insert(pane_id.clone());
+            std::thread::spawn(move || {
+                let text = crate::multiplexer::backend_for(kind).read_pane(&pane_id, 50);
+                let _ = tx.send((pane_id, text));
+            });
+        }
+        // Test doubles have no kind and answer at once.
+        None => {
+            if let Some(text) = app.multiplexer.read_pane(&pane_id, 50) {
+                apply_pane_preview(app, &pane_id, &text);
+            }
+        }
+    }
+}
+
+/// Put `text` (a pane's last lines) as the preview on every `*` row of
+/// pane `pane_id`.
+///
+/// For panes mode, `build_merged_rows` is a straight clone of
+/// `self.rows`, so the preview goes into BOTH lists: a later rebuild
+/// (a cmdline update calls `self.rows = self.fetch()` and rebuilds
+/// `merged_rows`) would otherwise wipe it, and the preview would
+/// "toggle" between frames. `refetch_panes_rows_keep_previews` carries
+/// it across such rebuilds. An unavailable read never gets here, so a
+/// transient failure keeps the last good preview.
+pub(crate) fn apply_pane_preview(app: &mut App, pane_id: &str, text: &str) {
+    let preview: String = text
+        .lines()
+        .take(crate::tui::SOURCE_CONTEXT_LINES)
+        .collect::<Vec<_>>()
+        .join("\n");
+    for row in app.rows.iter_mut().chain(app.merged_rows.iter_mut()) {
+        if row.mode == "pane" && row.session_id == pane_id && row.preview != preview {
+            row.preview = preview.clone();
         }
     }
 }

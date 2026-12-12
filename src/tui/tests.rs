@@ -37143,3 +37143,32 @@ fn empty_state_offers_mode_specific_creation_hints() {
         );
     }
 }
+
+/// A preview read that finished in the background lands on its pane's
+/// rows wherever the cursor is by now, clears the in-flight mark, and
+/// a failed read keeps the last good preview.
+#[test]
+fn background_pane_preview_lands_on_its_rows() {
+    let mut app = global_test_app(&[]);
+    let pane = |id: &str| HistoryRow {
+        mode: "pane".to_string(),
+        session_id: id.to_string(),
+        ..Default::default()
+    };
+    app.rows = vec![pane("lphar/block:a"), pane("block:b")];
+    app.merged_rows = app.rows.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.pane_preview_channel = Some((tx.clone(), rx));
+    app.pane_preview_inflight.insert("lphar/block:a".to_string());
+
+    tx.send(("lphar/block:a".to_string(), Some("$ make\nok".to_string()))).unwrap();
+    app.process_pane_previews();
+    assert_eq!(app.rows[0].preview, "$ make\nok");
+    assert_eq!(app.merged_rows[0].preview, "$ make\nok");
+    assert!(app.rows[1].preview.is_empty(), "other panes untouched");
+    assert!(app.pane_preview_inflight.is_empty());
+
+    tx.send(("lphar/block:a".to_string(), None)).unwrap();
+    app.process_pane_previews();
+    assert_eq!(app.merged_rows[0].preview, "$ make\nok", "failed read keeps the old preview");
+}
