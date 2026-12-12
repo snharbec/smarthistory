@@ -50,6 +50,7 @@
 //!
 //! Examples:
 //!   `,result @rust`     -> search for "result", .rs files only
+//!   `,todo @md`         -> search for "todo", .md/.markdown files (extension alias)
 //!   `,tui *.rs @rust`   -> search for "tui", .rs files only (both filters agree here)
 //!
 //! ## Performance characteristics
