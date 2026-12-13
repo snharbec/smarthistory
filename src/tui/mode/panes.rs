@@ -298,6 +298,19 @@ pub(crate) fn pattern(app: &App) -> &str {
 ///    workspace header (and vice versa).
 use crate::tui::herdr_snapshot_debug_log;
 
+// Test-only switch: when set on the current thread,
+// `refresh_session_panes` behaves as if the TUI weren't running
+// inside any multiplexer pane, instead of snapshotting the live
+// tmux / herdr / Rex session the test process happens to run in
+// (`$TMUX_PANE` / `$HERDR_PANE_ID` / `$REX_BLOCK`). Thread-local, so
+// a test can set it without racing tests on other threads the way
+// mutating the process environment would.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static NO_LIVE_MULTIPLEXER: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 pub(crate) fn fetch(app: &mut App) -> Result<Vec<HistoryRow>> {
     crate::tui::mode::panes::refresh_session_panes(app);
     herdr_snapshot_debug_log(&format!(
@@ -1018,6 +1031,10 @@ fn last_ssh_connection_timestamp(app: &App, ssh_command: &str) -> i64 {
     /// - `id` = synthetic decreasing negative.
     pub(crate) fn refresh_session_panes(app: &mut App) {
         if !app.session_panes.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        if NO_LIVE_MULTIPLEXER.with(std::cell::Cell::get) {
             return;
         }
         // The pane id the TUI is

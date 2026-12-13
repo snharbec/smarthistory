@@ -19716,6 +19716,9 @@ fn fetch_panes_inserts_sessions_group_header_when_live_workspace_present() {
 #[test]
 fn fetch_panes_omits_sessions_group_header_with_no_live_workspace() {
     use crate::tui::state::HistoryRow;
+    // Keep the live multiplexer session this test may run in out
+    // of the snapshot: it would contribute real workspace rows.
+    crate::tui::mode::panes::NO_LIVE_MULTIPLEXER.with(|c| c.set(true));
     let mut app = panes_test_app(&[]);
     app.sessions = vec![HistoryRow {
         id: -1,
@@ -22347,13 +22350,16 @@ fn fetch_session_panes_no_op_when_not_in_tmux() {
     // depends on the
     // real running
     // multiplexer's snapshot.
+    // `$REX_BLOCK` (inside a Rex pane) counts too — it's the
+    // third pane-id source `refresh_session_panes` consults.
     let tmux_pane = std::env::var("TMUX_PANE").ok();
     let herdr_pane = std::env::var("HERDR_PANE_ID").ok();
+    let rex_block = std::env::var("REX_BLOCK").ok();
     crate::tui::mode::panes::refresh_session_panes(&mut app);
-    if tmux_pane.is_none() && herdr_pane.is_none() {
+    if tmux_pane.is_none() && herdr_pane.is_none() && rex_block.is_none() {
         assert!(
             app.session_panes.is_empty(),
-            "cache must stay empty when neither $TMUX_PANE nor $HERDR_PANE_ID is set"
+            "cache must stay empty when none of $TMUX_PANE, $HERDR_PANE_ID, $REX_BLOCK is set"
         );
     }
     // In both cases, no panic.
@@ -31454,6 +31460,10 @@ fn panes_select_initial_row_handles_empty_list() {
     // query. The
     // selection is
     // `None`.
+    // Keep the live multiplexer session this test may run in out
+    // of the snapshot: an empty cache would otherwise be refilled
+    // from it.
+    crate::tui::mode::panes::NO_LIVE_MULTIPLEXER.with(|c| c.set(true));
     let mut app = panes_select_test_app(vec![], "*");
     app.rows = crate::tui::mode::panes::fetch(&mut app).unwrap();
     app.merged_rows = app.rows.clone();
