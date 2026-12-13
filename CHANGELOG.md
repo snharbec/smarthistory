@@ -6,6 +6,13 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `smarthistory last-session` on Rex jumped to the *last session in
+  `session.list` order* instead of the one you were in before. The `*` view's
+  snapshot polled every session with `session.view`, and the Rex server records
+  a focus-history entry for whatever session a read lands in, so the poll
+  overwrote the real history. The snapshot now takes the view from
+  `session.attach`, which returns the same data and records nothing. See
+  [docs/multiplexer.md](docs/multiplexer.md#switching-back-smarthistory-last-session).
 - The parallel file walker (`/` files mode, `walk_dir`) could hang forever: a
   worker could miss the "walk finished" wakeup because the pending counter was
   dropped to zero without holding the queue lock. A panic while processing a

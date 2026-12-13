@@ -44,15 +44,24 @@ use std::path::Path;
 /// array from an empty object, and a whole-table encode would make
 /// "no blocks" ambiguous.
 ///
-/// Sessions other than the caller's must be attached before
-/// `session.view` answers for them; the attach lasts only as long as
-/// this short-lived `rex do` connection.
+/// Sessions other than the caller's must be attached before their view
+/// is available; the attach lasts only as long as this short-lived
+/// `rex do` connection.
+///
+/// It takes the view from `session.attach` rather than calling
+/// `session.view`, because the server records a focus-history entry for
+/// whatever session a read lands in: polling every session with
+/// `session.view` made the last session in `session.list` order look
+/// like the newest one, which broke `smarthistory last-session` (it
+/// jumped to that session instead of the previous one). `attach`
+/// reports the same view and records nothing, so polling leaves the
+/// history alone. `block.method` does not record either.
 const SNAPSHOT_LUA: &str = r#"
 local rows = {}
 local listed = rex.call("session.list", {}) or {}
 for _, s in ipairs(listed.sessions or {}) do
-  pcall(rex.call, "session.attach", {session_id = s.session_id})
-  local view = rex.call("session.view", {session_id = s.session_id})
+  local ok, attached = pcall(rex.call, "session.attach", {session_id = s.session_id})
+  local view = ok and attached and attached.view
   if view then
     for _, w in ipairs(view.windows or {}) do
       for _, layer in ipairs(w.layers or {}) do
@@ -851,19 +860,83 @@ fn inspect_caller_block() -> Option<serde_json::Value> {
 }
 
 /// The session holding `$REX_BLOCK`, if any.
+///
+/// `$REX_BLOCK` is looked up on this machine's server. A pane is
+/// sometimes shown here while its block lives on another host (the app
+/// connects to several servers, each with its own ids), and then the
+/// local lookup finds nothing. Rex injects `$REX_SESSION` beside it, so
+/// the session is still known and `last-session` can skip it instead of
+/// asking for "the previous session" with no filter.
 fn caller_session() -> Option<String> {
-    inspect_caller_block()?.get("session_id")?.as_str().map(str::to_string)
+    if let Some(session) =
+        inspect_caller_block().and_then(|v| v.get("session_id")?.as_str().map(str::to_string))
+    {
+        return Some(session);
+    }
+    std::env::var("REX_SESSION")
+        .ok()
+        .filter(|s| !s.is_empty())
 }
 
-/// The client that client actions should go to: `$REX_CLIENT` when
-/// set, otherwise the owner of `$REX_BLOCK` — the app the user typed
-/// the selection into. `None` leaves the choice to `rex` (fine when
-/// exactly one app is connected).
+/// The client that client actions should go to — the app the user is
+/// typing into.
+///
+/// `$REX_CLIENT` answers it exactly; Rex sets it in every terminal it
+/// opens, next to `$REX_BLOCK`. Without it the owner of `$REX_BLOCK` is
+/// the app the user came from, but only when that owner is this
+/// machine's app: with several hosts connected, an app on another host
+/// is a client of this server too (over the network), while the switch
+/// this server performs has to reach the screen in front of the user
+/// here. A `session.select` sent to the other host's client fails with
+/// "Remote control is off" and leaves the app where it was.
 fn caller_client() -> Option<String> {
     if let Some(c) = std::env::var("REX_CLIENT").ok().filter(|c| !c.is_empty()) {
         return Some(c);
     }
-    parse_block_owner(&inspect_caller_block()?)
+    let listed = rex_checked(&["client", "ls", "--json"]).ok();
+    let local_app = listed
+        .as_deref()
+        .and_then(|reply| pick_caller_app_client(reply, current_uid()));
+    let owner = inspect_caller_block().and_then(|v| parse_block_owner(&v));
+    match (owner, local_app) {
+        // The owner is this machine's app.
+        (Some(o), Some(l)) if o == l => Some(o),
+        // The owner is another host's app; drive the local one.
+        (Some(_), Some(l)) => Some(l),
+        // No owner (a detached block) or no local app identified: use
+        // what there is, and let `rex do` report an ambiguity.
+        (owner, local_app) => owner.or(local_app),
+    }
+}
+
+/// This process's Unix user ID, to tell this machine's app client from
+/// the ones other devices connect with.
+fn current_uid() -> Option<u32> {
+    Some(unsafe { libc::getuid() })
+}
+
+/// The app client to address when the caller's own block names none:
+/// the one that connected over this machine's socket as this user,
+/// and only when exactly one app client qualifies. With several hosts
+/// connected, each contributes an app client, and `rex do` refuses to
+/// guess among them. A client of this machine authenticates over a Unix
+/// socket (`principal.kind` `peer`), while the others arrive over the
+/// network.
+pub(crate) fn pick_caller_app_client(reply: &str, uid: Option<u32>) -> Option<String> {
+    let uid = u64::from(uid?);
+    let v: serde_json::Value = serde_json::from_str(reply.trim()).ok()?;
+    let is_local_app = |c: &&serde_json::Value| {
+        c.get("info").and_then(|i| i.get("kind")).and_then(|k| k.as_str()) == Some("app")
+            && c.get("principal").and_then(|p| p.get("kind")).and_then(|k| k.as_str())
+                == Some("peer")
+            && c.get("principal").and_then(|p| p.get("uid")).and_then(|u| u.as_u64()) == Some(uid)
+    };
+    let mut apps = v.get("clients")?.as_array()?.iter().filter(is_local_app);
+    let only = apps.next()?;
+    if apps.next().is_some() {
+        return None;
+    }
+    only.get("client_id")?.as_str().map(str::to_string)
 }
 
 /// The owning client id from a `rex block inspect --json` reply.
@@ -1026,6 +1099,28 @@ mod tests {
         assert_eq!(super::super::backend_for(MultiplexerKind::Rex).name(), "rex");
     }
 
+    /// The snapshot runs on every `*` refresh, in the caller's
+    /// principal. `session.view` (and `session.list_blocks`,
+    /// `session.describe_block`, `block inspect`) makes the server
+    /// record that session as the newest in the principal's focus
+    /// history, so polling every session with it made `last-session`
+    /// jump to the last session in `session.list` order instead of the
+    /// previous one. The script must only use reads that record
+    /// nothing: `session.list`, `session.attach` (whose reply carries
+    /// the view) and `block.method`.
+    #[test]
+    fn snapshot_script_only_uses_reads_that_record_no_focus() {
+        for quiet in ["session.list", "session.attach", "block.method"] {
+            assert!(SNAPSHOT_LUA.contains(quiet), "snapshot should use {quiet}");
+        }
+        for recording in ["session.view", "session.list_blocks", "session.describe_block"] {
+            assert!(
+                !SNAPSHOT_LUA.contains(&format!("\"{recording}\"")),
+                "snapshot must not call {recording}: it records focus history"
+            );
+        }
+    }
+
     #[test]
     fn parse_snapshot_tolerates_empty_and_garbage() {
         assert!(parse_snapshot("\"\"").is_empty());
@@ -1130,6 +1225,41 @@ mod tests {
       {"client_id": "client:cli", "info": {"kind": "cli"}},
       {"client_id": "client:app2", "info": {"kind": "app", "label": "laptop"}}
     ]}"#;
+
+    /// The clients a machine with other hosts connected sees: this
+    /// Mac's app over the local socket as uid 501, and another host's
+    /// app over the network. The block a script created has no owner,
+    /// so [`caller_client`] has to fall back to this Mac's app; picking
+    /// the other host's app fails (it lives on a server it isn't
+    /// connected to here) or sends the selection to the wrong screen.
+    #[test]
+    fn caller_app_client_skips_the_apps_of_other_hosts() {
+        let mixed = r#"{"clients": [
+          {"client_id": "client:here", "info": {"kind": "app", "label": "arrakis"},
+           "principal": {"kind": "peer", "uid": 501}},
+          {"client_id": "client:elsewhere", "info": {"kind": "app", "label": "lphar"},
+           "principal": {"kind": "tailscale"}},
+          {"client_id": "client:cli", "info": {"kind": "cli"},
+           "principal": {"kind": "peer", "uid": 501}}
+        ]}"#;
+        assert_eq!(pick_caller_app_client(mixed, Some(501)).as_deref(), Some("client:here"));
+        // Another user's app on this machine is not the caller's.
+        assert_eq!(pick_caller_app_client(mixed, Some(1000)), None);
+        // No uid (not a Unix peer) leaves it to rex rather than guessing.
+        assert_eq!(pick_caller_app_client(mixed, None), None);
+        // Two local app clients: ambiguous, let rex complain rather
+        // than drive one of them.
+        let two_local = r#"{"clients": [
+          {"client_id": "client:a", "info": {"kind": "app"}, "principal": {"kind": "peer", "uid": 501}},
+          {"client_id": "client:b", "info": {"kind": "app"}, "principal": {"kind": "peer", "uid": 501}}
+        ]}"#;
+        assert_eq!(pick_caller_app_client(two_local, Some(501)), None);
+        // An app whose principal is unknown is treated as not local.
+        let unknown = r#"{"clients": [
+          {"client_id": "client:a", "info": {"kind": "app"}}
+        ]}"#;
+        assert_eq!(pick_caller_app_client(unknown, Some(501)), None);
+    }
 
     #[test]
     fn remote_client_is_found_by_app_label() {

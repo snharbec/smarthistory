@@ -258,6 +258,17 @@ herdr workspace or Rex session. Run it twice to toggle between two, like `cd -`.
   that session's own focus to its last pane, but the app keeps showing the
   current session.
 
+  That history is per principal, so every `rex` command smarthistory runs
+  shares it with the app — including the `*` view's snapshot. The server adds an
+  entry for the session a *read* lands in (`session.view`,
+  `session.list_blocks`, `session.describe_block`, `rex block inspect`) when it
+  arrives in a session other than the one recorded last. A poll of every
+  session therefore ends with the last one in `session.list` order as the newest
+  entry, and `last-session` jumps there. The snapshot must only use reads that
+  record nothing: `session.list`, `session.attach` (its reply carries the view)
+  and `block.method`. Keep that in mind before adding a call to the snapshot
+  script.
+
 It acts on the multiplexer the shell runs inside (`$HERDR_PANE_ID` /
 `$HERDR_SOCKET_PATH`, then `$TMUX`, then `$REX_BLOCK`), else on the configured
 `multiplexer=`.
