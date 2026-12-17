@@ -6,6 +6,12 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Rex: picking a row in the `*` view (e.g. from the `C-b t` popup) often did
+  not switch sessions. The Rex app refuses client actions while the person is
+  typing ("The person is typing; try again after a pause"), and the Enter that
+  picks the row counts as typing, so `session.select` sent right after it was
+  refused and the popup closed silently. smarthistory now retries that refusal
+  for up to ~4.5 s; other errors still fail at once.
 - Rex: picking a configured session (the `*` view's *Directories* group) or a
   host whose session was already open did nothing. The "already open" branch
   only knew herdr and staged `tmux select-pane … && tmux switch-client …` for

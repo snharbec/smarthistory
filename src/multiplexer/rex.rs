@@ -733,7 +733,34 @@ fn select_session(
         wid = format!("window_id={w}");
         args.push(&wid);
     }
-    rex_checked_on(host, &args).map(|_| ())
+    let mut delays = typing_retry_delays_ms().into_iter();
+    loop {
+        match rex_checked_on(host, &args) {
+            Ok(_) => return Ok(()),
+            Err(e) if is_typing_refusal(&e) => match delays.next() {
+                Some(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+                None => return Err(e),
+            },
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// True when the Rex app turned a client action down because the
+/// person is typing ("The person is typing; try again after a pause;
+/// nothing was done."). The Enter that picks a row in the `*` view is
+/// typing, so a `session.select` sent right after it is refused every
+/// time; after a short pause the same call goes through.
+pub(crate) fn is_typing_refusal(err: &str) -> bool {
+    let err = err.to_ascii_lowercase();
+    err.contains("is typing") && err.contains("try again")
+}
+
+/// Pauses between retries of a typing-refused `session.select`: about
+/// four seconds in all, more than the app's typing window, short enough
+/// that a popup that cannot switch still closes promptly.
+pub(crate) fn typing_retry_delays_ms() -> Vec<u64> {
+    vec![300, 500, 700, 1_000, 1_000, 1_000]
 }
 
 /// The client on `host` that belongs to the app the user types into.

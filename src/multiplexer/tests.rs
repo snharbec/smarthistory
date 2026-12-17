@@ -1202,3 +1202,23 @@ fn run_bounded_without_drops_the_named_variables() {
     .unwrap();
     assert_eq!(String::from_utf8_lossy(&out).trim(), "unset");
 }
+
+/// The Rex app refuses client actions while the person is typing, and
+/// the Enter that picks a `*` row is typing: `session.select` sent
+/// right after it comes back refused. Only that refusal is retried.
+#[test]
+fn rex_typing_refusal_is_retryable() {
+    let refused = "rex -C client:x do session.select session_id=session:y failed: \
+                   Error: refused: The person is typing; try again after a pause; nothing was done.";
+    assert!(rex::is_typing_refusal(refused));
+    assert!(!rex::is_typing_refusal("rex do session.select failed: Remote control is off"));
+    assert!(!rex::is_typing_refusal("rex do session.select failed: client target default is ambiguous"));
+}
+
+#[test]
+fn rex_typing_retry_delays_are_bounded() {
+    let delays = rex::typing_retry_delays_ms();
+    assert!(!delays.is_empty());
+    let total: u64 = delays.iter().sum();
+    assert!((1_000..=6_000).contains(&total), "total wait {total} ms");
+}
