@@ -37172,3 +37172,27 @@ fn background_pane_preview_lands_on_its_rows() {
     app.process_pane_previews();
     assert_eq!(app.merged_rows[0].preview, "$ make\nok", "failed read keeps the old preview");
 }
+
+/// A bare `smarthistory --prefix '*'` typed at the prompt has no
+/// parent shell to `eval` the staged switch command, so it must run
+/// it itself. Under the zsh widget stdout is a pipe (`$(...)`), and
+/// the widget keeps doing the running.
+#[test]
+fn panes_selection_runs_itself_only_when_stdout_is_a_terminal() {
+    let p = crate::QueryPrefixes::default();
+    let run = exit_code::RUN;
+    assert!(runs_staged_command_itself(p.panes, &p, run, true));
+    assert!(
+        !runs_staged_command_itself(p.panes, &p, run, false),
+        "piped stdout: the shell widget evals the printed command"
+    );
+    assert!(
+        !runs_staged_command_itself(p.panes, &p, exit_code::EDIT_END, true),
+        "an edit pick prefills the line, it is never run"
+    );
+    assert!(
+        !runs_staged_command_itself(MODE_NONE, &p, run, true),
+        "history mode keeps printing the command"
+    );
+    assert!(!runs_staged_command_itself(p.files, &p, run, true));
+}

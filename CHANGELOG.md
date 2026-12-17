@@ -6,6 +6,11 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `smarthistory --prefix '*'` typed at the prompt never switched sessions: the
+  TUI printed the staged switch command (`smarthistory rex focus-pane …`) for a
+  parent shell to `eval`, and with no shell widget around nothing ran it. A
+  `*`-mode pick now runs its command itself when stdout is a terminal; under
+  the zsh widget (stdout captured) it still prints as before.
 - `smarthistory last-session` on Rex jumped to the *last session in
   `session.list` order* instead of the one you were in before. The `*` view's
   snapshot polled every session with `session.view`, and the Rex server records

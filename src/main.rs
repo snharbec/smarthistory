@@ -9302,8 +9302,11 @@ fn run_tui_command(
         pid_complete.is_some(),
         root,
     )? {
-        Some((command, pick_mode)) => {
-            if exec {
+        Some((command, pick_mode, run_here)) => {
+            // `run_here`: a `*`-mode switch picked with stdout on a
+            // terminal, i.e. no parent shell will `eval` it (see
+            // `tui::runs_staged_command_itself`).
+            if exec || run_here {
                 // `--exec` mode: run the command
                 // directly via `sh -c` and exit
                 // with its exit code. This lets
