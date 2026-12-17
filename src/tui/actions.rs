@@ -1743,10 +1743,10 @@ impl App {
                             )
                         }
                     } else {
-                        format!(
-                            "tmux select-pane -t {} && tmux switch-client -t {}",
-                            pane_id, pane_id
-                        )
+                        // tmux and Rex: the backend's own pane focus
+                        // (`tmux select-pane && switch-client`, or
+                        // `smarthistory rex focus-pane`).
+                        self.multiplexer.focus_pane(pane_id, "").unwrap_or_default()
                     }
                 } else {
                     // No existing workspace — create one.
@@ -1917,28 +1917,13 @@ impl App {
                                 )
                         }
                     } else {
-                        // tmux:
-                        // focus the
-                        // pane
-                        // (the
-                        // `ssh`
-                        // body is
-                        // already
-                        // running
-                        // there).
-                        if exec.is_empty() {
-                            format!(
-                                "tmux select-pane -t {} && tmux switch-client -t {}",
-                                pane_id, pane_id,
-                            )
-                        } else {
-                            format!(
-                                    "tmux select-pane -t {} && tmux switch-client -t {} && tmux send-keys -t {} {} Enter",
-                                    pane_id,
-                                    pane_id,
-                                    pane_id,
-                                    crate::util::shell_quote(&exec),
-                                )
+                        // tmux and Rex: focus the pane through the
+                        // backend (the `ssh` body is already running
+                        // there), then type the post-connect command.
+                        let focus = self.multiplexer.focus_pane(pane_id, "").unwrap_or_default();
+                        match self.multiplexer.send_in_pane_command(pane_id, &exec) {
+                            Some(send) if !exec.is_empty() => format!("{focus} && {send}"),
+                            _ => focus,
                         }
                     }
                 } else {

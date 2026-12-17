@@ -6,6 +6,12 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Rex: picking a configured session (the `*` view's *Directories* group) or a
+  host whose session was already open did nothing. The "already open" branch
+  only knew herdr and staged `tmux select-pane … && tmux switch-client …` for
+  everything else, which fails silently under Rex. It now focuses through the
+  backend (`smarthistory rex focus-pane …`); tmux gets the same command as
+  before.
 - `smarthistory --prefix '*'` typed at the prompt never switched sessions: the
   TUI printed the staged switch command (`smarthistory rex focus-pane …`) for a
   parent shell to `eval`, and with no shell widget around nothing ran it. A

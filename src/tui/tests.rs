@@ -37196,3 +37196,73 @@ fn panes_selection_runs_itself_only_when_stdout_is_a_terminal() {
     );
     assert!(!runs_staged_command_itself(p.files, &p, run, true));
 }
+
+/// Enter on the configured session `name` while a live workspace with
+/// that label exists (pane `pane_id`), under `kind`'s backend.
+fn enter_on_existing_session(kind: crate::multiplexer::MultiplexerKind, name: &str, pane_id: &str) -> String {
+    let mut app = shortcut_app(&[]);
+    app.multiplexer = crate::multiplexer::backend_for(kind);
+    app.tmux_windows = vec![TmuxWindowInfo {
+        pane_id: pane_id.to_string(),
+        workspace_label: name.to_string(),
+        ..Default::default()
+    }];
+    let idx = app
+        .merged_rows()
+        .iter()
+        .position(|r| r.mode == "session" && r.command == name)
+        .expect("session row");
+    app.list_state.select(Some(idx));
+    app.select_for_run();
+    app.selection.expect("a staged command")
+}
+
+/// A configured session that is already open in Rex is focused with
+/// the Rex helper. It used to fall through to tmux's `select-pane` /
+/// `switch-client`, which fails silently under Rex.
+#[test]
+fn existing_configured_session_focuses_via_rex_backend() {
+    let cmd = enter_on_existing_session(crate::multiplexer::MultiplexerKind::Rex, "Home", "block:abc");
+    assert!(cmd.contains("smarthistory rex focus-pane"), "staged: {cmd}");
+    assert!(!cmd.contains("tmux"), "staged: {cmd}");
+}
+
+#[test]
+fn existing_configured_session_still_focuses_via_tmux() {
+    let cmd = enter_on_existing_session(crate::multiplexer::MultiplexerKind::Tmux, "Home", "%7");
+    assert_eq!(cmd, "tmux select-pane -t %7 && tmux switch-client -t %7");
+}
+
+/// Enter on host `name` while a workspace labelled after it exists.
+fn enter_on_existing_host(kind: crate::multiplexer::MultiplexerKind, exec: &str) -> String {
+    let mut app = panes_test_app(&[]);
+    app.multiplexer = crate::multiplexer::backend_for(kind);
+    app.hosts = vec![HistoryRow { command: "box".to_string(), mode: "host".to_string(), ..Default::default() }];
+    app.host_defs = vec![HostDef {
+        name: "box".to_string(),
+        host: "box".to_string(),
+        exec: exec.to_string(),
+        ..Default::default()
+    }];
+    app.tmux_windows = vec![TmuxWindowInfo {
+        pane_id: "block:h1".to_string(),
+        workspace_label: "box".to_string(),
+        ..Default::default()
+    }];
+    app.query = String::from("*");
+    app.refresh();
+    let idx = app.merged_rows().iter().position(|r| r.mode == "host").expect("host row");
+    app.list_state.select(Some(idx));
+    app.select_for_run();
+    app.selection.expect("a staged command")
+}
+
+#[test]
+fn existing_host_workspace_focuses_via_rex_backend() {
+    let cmd = enter_on_existing_host(crate::multiplexer::MultiplexerKind::Rex, "");
+    assert!(cmd.contains("smarthistory rex focus-pane"), "staged: {cmd}");
+    assert!(!cmd.contains("tmux"), "staged: {cmd}");
+    let cmd = enter_on_existing_host(crate::multiplexer::MultiplexerKind::Rex, "uptime");
+    assert!(cmd.contains("smarthistory rex focus-pane") && cmd.contains("rex send -b"), "staged: {cmd}");
+    assert!(!cmd.contains("tmux"), "staged: {cmd}");
+}
