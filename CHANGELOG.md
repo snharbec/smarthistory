@@ -6,6 +6,31 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Rex: connecting to a configured host with no session open yet staged
+  `tmux new-session …`. It now runs `smarthistory rex new LABEL ~ --send
+  'ssh …' [--send EXEC]`: a new Rex session whose shell gets the `ssh` command
+  (and the host's `exec`) typed in, then shown.
+- Rex: typing a command into another session's terminal (a host's `exec`, the
+  `.command` hook) used `rex send -b BLOCK`, which only finds blocks in the
+  caller's session. The new `smarthistory rex send BLOCK TEXT` looks up the
+  block's session first.
+- Rex: picking a row in the `*` view (e.g. from the `C-b t` popup) often did
+  not switch sessions. The Rex app refuses client actions while the person is
+  typing ("The person is typing; try again after a pause"), and the Enter that
+  picks the row counts as typing, so `session.select` sent right after it was
+  refused and the popup closed silently. smarthistory now retries that refusal
+  for up to ~4.5 s; other errors still fail at once.
+- Rex: picking a configured session (the `*` view's *Directories* group) or a
+  host whose session was already open did nothing. The "already open" branch
+  only knew herdr and staged `tmux select-pane … && tmux switch-client …` for
+  everything else, which fails silently under Rex. It now focuses through the
+  backend (`smarthistory rex focus-pane …`); tmux gets the same command as
+  before.
+- `smarthistory --prefix '*'` typed at the prompt never switched sessions: the
+  TUI printed the staged switch command (`smarthistory rex focus-pane …`) for a
+  parent shell to `eval`, and with no shell widget around nothing ran it. A
+  `*`-mode pick now runs its command itself when stdout is a terminal; under
+  the zsh widget (stdout captured) it still prints as before.
 - `smarthistory last-session` on Rex jumped to the *last session in
   `session.list` order* instead of the one you were in before. The `*` view's
   snapshot polled every session with `session.view`, and the Rex server records

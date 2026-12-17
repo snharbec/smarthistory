@@ -37172,3 +37172,140 @@ fn background_pane_preview_lands_on_its_rows() {
     app.process_pane_previews();
     assert_eq!(app.merged_rows[0].preview, "$ make\nok", "failed read keeps the old preview");
 }
+
+/// A bare `smarthistory --prefix '*'` typed at the prompt has no
+/// parent shell to `eval` the staged switch command, so it must run
+/// it itself. Under the zsh widget stdout is a pipe (`$(...)`), and
+/// the widget keeps doing the running.
+#[test]
+fn panes_selection_runs_itself_only_when_stdout_is_a_terminal() {
+    let p = crate::QueryPrefixes::default();
+    let run = exit_code::RUN;
+    assert!(runs_staged_command_itself(p.panes, &p, run, true));
+    assert!(
+        !runs_staged_command_itself(p.panes, &p, run, false),
+        "piped stdout: the shell widget evals the printed command"
+    );
+    assert!(
+        !runs_staged_command_itself(p.panes, &p, exit_code::EDIT_END, true),
+        "an edit pick prefills the line, it is never run"
+    );
+    assert!(
+        !runs_staged_command_itself(MODE_NONE, &p, run, true),
+        "history mode keeps printing the command"
+    );
+    assert!(!runs_staged_command_itself(p.files, &p, run, true));
+}
+
+/// Enter on the configured session `name` while a live workspace with
+/// that label exists (pane `pane_id`), under `kind`'s backend.
+fn enter_on_existing_session(kind: crate::multiplexer::MultiplexerKind, name: &str, pane_id: &str) -> String {
+    let mut app = shortcut_app(&[]);
+    app.multiplexer = crate::multiplexer::backend_for(kind);
+    app.tmux_windows = vec![TmuxWindowInfo {
+        pane_id: pane_id.to_string(),
+        workspace_label: name.to_string(),
+        ..Default::default()
+    }];
+    let idx = app
+        .merged_rows()
+        .iter()
+        .position(|r| r.mode == "session" && r.command == name)
+        .expect("session row");
+    app.list_state.select(Some(idx));
+    app.select_for_run();
+    app.selection.expect("a staged command")
+}
+
+/// A configured session that is already open in Rex is focused with
+/// the Rex helper. It used to fall through to tmux's `select-pane` /
+/// `switch-client`, which fails silently under Rex.
+#[test]
+fn existing_configured_session_focuses_via_rex_backend() {
+    let cmd = enter_on_existing_session(crate::multiplexer::MultiplexerKind::Rex, "Home", "block:abc");
+    assert!(cmd.contains("smarthistory rex focus-pane"), "staged: {cmd}");
+    assert!(!cmd.contains("tmux"), "staged: {cmd}");
+}
+
+#[test]
+fn existing_configured_session_still_focuses_via_tmux() {
+    let cmd = enter_on_existing_session(crate::multiplexer::MultiplexerKind::Tmux, "Home", "%7");
+    assert_eq!(cmd, "tmux select-pane -t %7 && tmux switch-client -t %7");
+}
+
+/// Enter on host `name` while a workspace labelled after it exists.
+fn enter_on_existing_host(kind: crate::multiplexer::MultiplexerKind, exec: &str) -> String {
+    let mut app = panes_test_app(&[]);
+    app.multiplexer = crate::multiplexer::backend_for(kind);
+    app.hosts = vec![HistoryRow { command: "box".to_string(), mode: "host".to_string(), ..Default::default() }];
+    app.host_defs = vec![HostDef {
+        name: "box".to_string(),
+        host: "box".to_string(),
+        exec: exec.to_string(),
+        ..Default::default()
+    }];
+    app.tmux_windows = vec![TmuxWindowInfo {
+        pane_id: "block:h1".to_string(),
+        workspace_label: "box".to_string(),
+        ..Default::default()
+    }];
+    app.query = String::from("*");
+    app.refresh();
+    let idx = app.merged_rows().iter().position(|r| r.mode == "host").expect("host row");
+    app.list_state.select(Some(idx));
+    app.select_for_run();
+    app.selection.expect("a staged command")
+}
+
+#[test]
+fn existing_host_workspace_focuses_via_rex_backend() {
+    let cmd = enter_on_existing_host(crate::multiplexer::MultiplexerKind::Rex, "");
+    assert!(cmd.contains("smarthistory rex focus-pane"), "staged: {cmd}");
+    assert!(!cmd.contains("tmux"), "staged: {cmd}");
+    let cmd = enter_on_existing_host(crate::multiplexer::MultiplexerKind::Rex, "uptime");
+    assert!(cmd.contains("smarthistory rex focus-pane") && cmd.contains("smarthistory rex send block:h1 uptime"), "staged: {cmd}");
+    assert!(!cmd.contains("tmux"), "staged: {cmd}");
+}
+
+/// Enter on host `box` with no workspace open for it yet.
+fn enter_on_new_host(kind: crate::multiplexer::MultiplexerKind, exec: &str) -> String {
+    let mut app = panes_test_app(&[]);
+    app.multiplexer = crate::multiplexer::backend_for(kind);
+    app.hosts = vec![HistoryRow { command: "box".to_string(), mode: "host".to_string(), ..Default::default() }];
+    app.host_defs = vec![HostDef {
+        name: "box".to_string(),
+        host: "box".to_string(),
+        exec: exec.to_string(),
+        ..Default::default()
+    }];
+    // Something unrelated is open, so the snapshot isn't refetched.
+    app.tmux_windows = vec![TmuxWindowInfo {
+        pane_id: "block:other".to_string(),
+        workspace_label: "other".to_string(),
+        ..Default::default()
+    }];
+    app.query = String::from("*");
+    app.refresh();
+    let idx = app.merged_rows().iter().position(|r| r.mode == "host").expect("host row");
+    app.list_state.select(Some(idx));
+    app.select_for_run();
+    app.selection.expect("a staged command")
+}
+
+/// Connecting to a host that has no session yet used to stage
+/// `tmux new-session …` under Rex.
+#[test]
+fn new_host_connection_creates_a_rex_session() {
+    let cmd = enter_on_new_host(crate::multiplexer::MultiplexerKind::Rex, "");
+    assert!(cmd.starts_with("smarthistory rex new box "), "staged: {cmd}");
+    assert!(cmd.contains("--send 'ssh "), "staged: {cmd}");
+    assert!(!cmd.contains("tmux"), "staged: {cmd}");
+    let cmd = enter_on_new_host(crate::multiplexer::MultiplexerKind::Rex, "uptime");
+    assert!(cmd.ends_with("--send uptime"), "staged: {cmd}");
+}
+
+#[test]
+fn new_host_connection_under_tmux_is_unchanged() {
+    let cmd = enter_on_new_host(crate::multiplexer::MultiplexerKind::Tmux, "");
+    assert!(cmd.starts_with("tmux new-session -d -s box; tmux switch-client -t box; tmux send-keys "), "staged: {cmd}");
+}

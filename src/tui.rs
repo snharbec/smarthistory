@@ -12462,6 +12462,25 @@ fn prefix_selection_with_space(sel: String) -> String {
 /// the current `app.query`; the caller computes it once
 /// before taking the selection so the borrow of `app`
 /// is released by the time `app.selection.take()` runs.
+/// Whether the TUI should run the staged selection itself (`sh -c`)
+/// instead of printing it for a parent shell to `eval`.
+///
+/// Only a `*`-mode pick qualifies: its command is a multiplexer switch
+/// (`smarthistory rex focus-pane ...`, `tmux switch-client ...`) that
+/// does nothing until something runs it. Under the zsh widget stdout
+/// is captured by `$(...)` and the widget runs it; a bare
+/// `smarthistory --prefix '*'` typed at the prompt prints to the
+/// terminal, where nothing ever would. Edit picks (`Left`/`Right`)
+/// only prefill the line, so they are never run.
+fn runs_staged_command_itself(
+    mode_char: char,
+    prefixes: &crate::QueryPrefixes,
+    pick_mode: i32,
+    stdout_is_terminal: bool,
+) -> bool {
+    stdout_is_terminal && pick_mode == exit_code::RUN && mode_char == prefixes.panes
+}
+
 fn maybe_prefix_selection_with_space(sel: String, mode_char: char) -> String {
     if mode_char == MODE_NONE {
         sel
@@ -12682,7 +12701,7 @@ pub fn run_tui_to_stdout(
     // roots against. Defaults to `current_dir()` when `None`. Unused
     // when `lock_process_picker` is set (no filesystem walk).
     root: Option<std::path::PathBuf>,
-) -> Result<Option<(String, i32)>> {
+) -> Result<Option<(String, i32, bool)>> {
     let mode = Mode::parse(&initial_mode).ok_or_else(|| {
         anyhow::anyhow!(
             "unknown TUI mode {:?}; expected one of SESS, SESSION, DIR, DIRECTORY, GLOBAL",
@@ -13146,7 +13165,13 @@ pub fn run_tui_to_stdout(
         } else {
             maybe_prefix_selection_with_space(sel, mode_char)
         };
-        Some((sel, pm))
+        let run_here = runs_staged_command_itself(
+            mode_char,
+            &app.query_prefixes,
+            pm,
+            std::io::IsTerminal::is_terminal(&std::io::stdout()),
+        );
+        Some((sel, pm, run_here))
     } else {
         None
     };

@@ -977,12 +977,23 @@ enum RexAction {
         /// Session id (`session:...`) or label.
         session: String,
     },
+    /// Type text into a Rex block (in any session) and press Enter.
+    Send {
+        /// The block, e.g. `block:01a2...` (`HOST/block:...` remote).
+        block_id: String,
+        /// The text to type.
+        text: String,
+    },
     /// Create a Rex session rooted at a directory and show it.
     New {
         /// Label for the new session.
         label: String,
         /// Working directory for its first terminal.
         dir: String,
+        /// Type TEXT into the new terminal and press Enter
+        /// (repeatable, in order), e.g. a host's `ssh` command.
+        #[arg(long, value_name = "TEXT")]
+        send: Vec<String>,
     },
 }
 
@@ -9302,8 +9313,11 @@ fn run_tui_command(
         pid_complete.is_some(),
         root,
     )? {
-        Some((command, pick_mode)) => {
-            if exec {
+        Some((command, pick_mode, run_here)) => {
+            // `run_here`: a `*`-mode switch picked with stdout on a
+            // terminal, i.e. no parent shell will `eval` it (see
+            // `tui::runs_staged_command_itself`).
+            if exec || run_here {
                 // `--exec` mode: run the command
                 // directly via `sh -c` and exit
                 // with its exit code. This lets
@@ -10257,7 +10271,10 @@ fn run_command(args: Args) -> anyhow::Result<()> {
                 RexAction::FocusSession { session } => {
                     crate::multiplexer::rex::rex_focus_session(&session)
                 }
-                RexAction::New { label, dir } => crate::multiplexer::rex::rex_new(&label, &dir),
+                RexAction::Send { block_id, text } => crate::multiplexer::rex::rex_send(&block_id, &text),
+                RexAction::New { label, dir, send } => {
+                    crate::multiplexer::rex::rex_new(&label, &dir, &send)
+                }
             };
             if let Err(e) = result {
                 eprintln!("smarthistory: {e}");
