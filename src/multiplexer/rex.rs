@@ -646,6 +646,15 @@ impl MultiplexerBackend for RexBackend {
         ))
     }
 
+    fn create_running_command(&self, dir: &Path, label: &str, lines: &[&str]) -> Option<String> {
+        let mut cmd = self.create_command(dir, label)?;
+        for line in lines {
+            cmd.push_str(" --send ");
+            cmd.push_str(&crate::util::shell_quote(line));
+        }
+        Some(cmd)
+    }
+
     /// This machine's sessions only: the caller reuses one for a local
     /// directory, and a remote session's roots are the remote's paths.
     fn list_sessions(&self) -> Option<Vec<MuxSession>> {
@@ -657,14 +666,11 @@ impl MultiplexerBackend for RexBackend {
         if pane_id.is_empty() {
             return None;
         }
-        let (host, raw) = split_target(pane_id);
-        let rex = match host {
-            Some(h) => format!("rex -S {}", crate::util::shell_quote(h)),
-            None => "rex".to_string(),
-        };
-        let block = crate::util::shell_quote(raw);
+        // `rex send -b BLOCK` finds a block only in the caller's own
+        // session, so the helper looks the block's session up first.
         Some(format!(
-            "{rex} send -b {block} {} && {rex} send-key -b {block} enter",
+            "smarthistory rex send {} {}",
+            crate::util::shell_quote(pane_id),
             crate::util::shell_quote(body)
         ))
     }
@@ -865,17 +871,71 @@ pub fn rex_focus_session(target: &str) -> Result<(), String> {
     select_session(host, &id, None)
 }
 
-/// `smarthistory rex new <label> <dir>`: create a session rooted at
-/// `dir` and show it.
-pub fn rex_new(label: &str, dir: &str) -> Result<(), String> {
-    let out = rex_checked(&["new", label, "-c", dir, "--json"])?;
-    let created: serde_json::Value = serde_json::from_str(&out)
+/// What `rex new --json` reports about the session it created.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct NewSession {
+    pub session_id: String,
+    /// The terminal in its first window, where `--send` types.
+    pub first_block: Option<String>,
+}
+
+/// Parse `rex new --json`.
+pub(crate) fn parse_new_session(reply: &str) -> Result<NewSession, String> {
+    let created: serde_json::Value = serde_json::from_str(reply.trim())
         .map_err(|e| format!("could not parse `rex new --json`: {e}"))?;
-    let sid = created
+    let session_id = created
         .get("session_id")
         .and_then(|s| s.as_str())
-        .ok_or_else(|| "`rex new --json` returned no session_id".to_string())?;
-    select_session(None, sid, None)
+        .ok_or_else(|| "`rex new --json` returned no session_id".to_string())?
+        .to_string();
+    let first_block = created
+        .get("initial_windows")
+        .and_then(|w| w.get(0))
+        .and_then(|w| w.get("block_ids"))
+        .and_then(|b| b.get(0))
+        .and_then(|b| b.as_str())
+        .map(str::to_string);
+    Ok(NewSession { session_id, first_block })
+}
+
+/// `smarthistory rex new <label> <dir> [--send TEXT]...`: create a
+/// session rooted at `dir`, type each `send` line (and Enter) into its
+/// terminal, and show it. Typing into the shell rather than running the
+/// line as the terminal's command keeps the shell around when it ends,
+/// the way a tmux or herdr host connection behaves.
+pub fn rex_new(label: &str, dir: &str, send: &[String]) -> Result<(), String> {
+    let created = parse_new_session(&rex_checked(&["new", label, "-c", dir, "--json"])?)?;
+    if !send.is_empty() {
+        let block = created
+            .first_block
+            .as_deref()
+            .ok_or_else(|| "`rex new --json` returned no terminal to type into".to_string())?;
+        for line in send {
+            type_line(None, &created.session_id, block, line)?;
+        }
+    }
+    select_session(None, &created.session_id, None)
+}
+
+/// Type `line` into `block` (in `session`) and press Enter. `rex send
+/// -b` resolves a block only in the caller's session unless `-s` names
+/// the session it lives in.
+fn type_line(host: Option<&str>, session: &str, block: &str, line: &str) -> Result<(), String> {
+    rex_checked_on(host, &["send", "-s", session, "-b", block, line])?;
+    rex_checked_on(host, &["send-key", "-s", session, "-b", block, "enter"])?;
+    Ok(())
+}
+
+/// `smarthistory rex send <block> <text>`: type `text` into a block in
+/// any session and press Enter. A remote block comes as `HOST/block:…`.
+pub fn rex_send(target: &str, text: &str) -> Result<(), String> {
+    let (host, block_id) = split_target(target);
+    let blocks = snapshot_host(host);
+    let block = blocks
+        .iter()
+        .find(|b| b.block_id == block_id)
+        .ok_or_else(|| format!("rex block {target} not found"))?;
+    type_line(host, &block.session_id, block_id, text)
 }
 
 /// `rex block inspect $REX_BLOCK --json` (the terminal this runs in),
@@ -1309,7 +1369,7 @@ mod tests {
         );
         assert_eq!(
             b.send_in_pane_command("har@lphar/block:x", "ls").unwrap(),
-            "rex -S har@lphar send -b block:x ls && rex -S har@lphar send-key -b block:x enter"
+            "smarthistory rex send har@lphar/block:x ls"
         );
     }
 
@@ -1358,7 +1418,7 @@ mod tests {
         let send = b.send_in_pane_command("block:x", "sh .command /tmp").unwrap();
         assert_eq!(
             send,
-            "rex send -b block:x 'sh .command /tmp' && rex send-key -b block:x enter"
+            "smarthistory rex send block:x 'sh .command /tmp'"
         );
     }
 }

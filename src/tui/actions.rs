@@ -1988,6 +1988,19 @@ impl App {
                                     crate::util::shell_quote(&exec),
                                 )
                         }
+                    } else if let Some(cmd) = {
+                        // A backend with a one-shot "new session
+                        // running these lines" form (Rex): type the
+                        // `ssh` body, then the post-connect command.
+                        let home = std::env::var("HOME").unwrap_or_default();
+                        let mut lines = vec![ssh_body.as_str()];
+                        if !exec.is_empty() {
+                            lines.push(exec.as_str());
+                        }
+                        self.multiplexer
+                            .create_running_command(std::path::Path::new(&home), &display_name, &lines)
+                    } {
+                        cmd
                     } else {
                         // tmux:
                         // create a

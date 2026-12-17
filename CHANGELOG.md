@@ -6,6 +6,14 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Rex: connecting to a configured host with no session open yet staged
+  `tmux new-session …`. It now runs `smarthistory rex new LABEL ~ --send
+  'ssh …' [--send EXEC]`: a new Rex session whose shell gets the `ssh` command
+  (and the host's `exec`) typed in, then shown.
+- Rex: typing a command into another session's terminal (a host's `exec`, the
+  `.command` hook) used `rex send -b BLOCK`, which only finds blocks in the
+  caller's session. The new `smarthistory rex send BLOCK TEXT` looks up the
+  block's session first.
 - Rex: picking a row in the `*` view (e.g. from the `C-b t` popup) often did
   not switch sessions. The Rex app refuses client actions while the person is
   typing ("The person is typing; try again after a pause"), and the Enter that

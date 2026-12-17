@@ -37263,6 +37263,49 @@ fn existing_host_workspace_focuses_via_rex_backend() {
     assert!(cmd.contains("smarthistory rex focus-pane"), "staged: {cmd}");
     assert!(!cmd.contains("tmux"), "staged: {cmd}");
     let cmd = enter_on_existing_host(crate::multiplexer::MultiplexerKind::Rex, "uptime");
-    assert!(cmd.contains("smarthistory rex focus-pane") && cmd.contains("rex send -b"), "staged: {cmd}");
+    assert!(cmd.contains("smarthistory rex focus-pane") && cmd.contains("smarthistory rex send block:h1 uptime"), "staged: {cmd}");
     assert!(!cmd.contains("tmux"), "staged: {cmd}");
+}
+
+/// Enter on host `box` with no workspace open for it yet.
+fn enter_on_new_host(kind: crate::multiplexer::MultiplexerKind, exec: &str) -> String {
+    let mut app = panes_test_app(&[]);
+    app.multiplexer = crate::multiplexer::backend_for(kind);
+    app.hosts = vec![HistoryRow { command: "box".to_string(), mode: "host".to_string(), ..Default::default() }];
+    app.host_defs = vec![HostDef {
+        name: "box".to_string(),
+        host: "box".to_string(),
+        exec: exec.to_string(),
+        ..Default::default()
+    }];
+    // Something unrelated is open, so the snapshot isn't refetched.
+    app.tmux_windows = vec![TmuxWindowInfo {
+        pane_id: "block:other".to_string(),
+        workspace_label: "other".to_string(),
+        ..Default::default()
+    }];
+    app.query = String::from("*");
+    app.refresh();
+    let idx = app.merged_rows().iter().position(|r| r.mode == "host").expect("host row");
+    app.list_state.select(Some(idx));
+    app.select_for_run();
+    app.selection.expect("a staged command")
+}
+
+/// Connecting to a host that has no session yet used to stage
+/// `tmux new-session …` under Rex.
+#[test]
+fn new_host_connection_creates_a_rex_session() {
+    let cmd = enter_on_new_host(crate::multiplexer::MultiplexerKind::Rex, "");
+    assert!(cmd.starts_with("smarthistory rex new box "), "staged: {cmd}");
+    assert!(cmd.contains("--send 'ssh "), "staged: {cmd}");
+    assert!(!cmd.contains("tmux"), "staged: {cmd}");
+    let cmd = enter_on_new_host(crate::multiplexer::MultiplexerKind::Rex, "uptime");
+    assert!(cmd.ends_with("--send uptime"), "staged: {cmd}");
+}
+
+#[test]
+fn new_host_connection_under_tmux_is_unchanged() {
+    let cmd = enter_on_new_host(crate::multiplexer::MultiplexerKind::Tmux, "");
+    assert!(cmd.starts_with("tmux new-session -d -s box; tmux switch-client -t box; tmux send-keys "), "staged: {cmd}");
 }

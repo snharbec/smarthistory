@@ -507,6 +507,15 @@ pub trait MultiplexerBackend: Send + Sync {
         None
     }
 
+    /// Stage a command that creates a new session labelled `label`
+    /// in `dir`, types each of `lines` (each followed by Enter) into
+    /// its first terminal, and shows it. Used to open a configured
+    /// host's `ssh` connection. `None` when the backend has no such
+    /// one-shot form; the caller then builds its own command.
+    fn create_running_command(&self, _dir: &Path, _label: &str, _lines: &[&str]) -> Option<String> {
+        None
+    }
+
     /// Stage a command that runs
     /// `body` *inside* the given
     /// pane (used by the
