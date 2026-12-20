@@ -36342,7 +36342,7 @@ fn panes_saved_destinations_show_the_action_enter_will_take() {
     assert_eq!(app.selected_row().unwrap().command, "Downloads");
     app.select_for_run();
     let command = app.selection.unwrap();
-    assert!(command.contains("new-session") && command.contains("/tmp/dl"), "{command}");
+    assert!(command.contains("new-session") && command.contains("/tmp/dl"));
 }
 
 #[test]
