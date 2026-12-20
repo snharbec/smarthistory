@@ -3634,27 +3634,7 @@ pub(super) fn build_help_lines(app: &App) -> Vec<Line<'static>> {
         &mut lines,
         "panes",
         qp.panes.to_string(),
-        // The `*`-mode view lists
-        // every pane across every
-        // tmux session / herdr
-        // workspace (selecting one
-        // jumps to it; each pane
-        // row carries a `[label]`
-        // badge so the user can
-        // tell which session /
-        // workspace the pane
-        // belongs to, and the
-        // filter is "group-aware":
-        // typing a token that
-        // matches a workspace
-        // label keeps the whole
-        // workspace (header + all
-        // child panes), and
-        // typing a pane command
-        // keeps that pane + its
-        // parent workspace
-        // header).
-        "list every pane across all tmux sessions / herdr workspaces (organized as a per-session / per-workspace tree with the panes indented underneath; each pane row carries a [label] badge showing its session / workspace; the filter is group-aware: a match on the workspace label keeps the whole workspace, a match on a pane keeps the pane and its parent header); Enter on the Sessions/Directories/hosts group headers collapses/expands them (▾/▸)",
+        "switch to a running session or create one from a saved directory, host or project. Search by session, command or path to see individual panes. Enter on a section heading folds or unfolds it.",
     );
     mode_row(
         &mut lines,
@@ -4960,7 +4940,32 @@ fn status_hints(app: &App) -> Vec<(String, &'static str)> {
         }
     };
     match mode {
-        ModeKind::Panes => hints.push(("1-9".to_string(), "jump")),
+        ModeKind::Panes => {
+            if let Some(row) = app.selected_row() {
+                let action = if super::is_pane_group(row) {
+                    if app.collapsed_pane_groups.contains(&row.command) { "expand" } else { "collapse" }
+                } else if row.mode == "pane" {
+                    "focus pane"
+                } else if picker_switches(app, row) {
+                    "switch session"
+                } else {
+                    "create session"
+                };
+                push(Action::Run, action, &mut hints);
+            }
+            if !super::in_shortcut_list(app) {
+                use super::state::PanesFilter;
+                for (action, filter, label) in [
+                    (Action::FilterPanesWindows, PanesFilter::Windows, "panes"),
+                    (Action::FilterPanesSessions, PanesFilter::Sessions, "saved"),
+                    (Action::FilterPanesHosts, PanesFilter::Hosts, "hosts"),
+                ] {
+                    push(action, if app.panes_filter == filter { "all" } else { label }, &mut hints);
+                }
+                let keys = if app.panes_pattern().trim().is_empty() { "1-9,0" } else { "Alt+1-9,0" };
+                hints.push((keys.to_string(), "jump"));
+            }
+        }
         ModeKind::History | ModeKind::Output => {
             push(Action::ShowOutput, "output", &mut hints);
         }
@@ -5454,29 +5459,9 @@ fn mode_badge(mode: Mode) -> Span<'static> {
     )
 }
 
-/// The selected row's 1-based position in natural top-to-bottom
-/// reading order, given the raw data index (`0` = newest for
-/// every mode except panes, which is already top-to-bottom) and
-/// the total row count. Returns `None` when nothing is selected
-/// or the list is empty. Used by `draw_list` to build the
-/// title's "N/M" suffix and to position the scrollbar thumb —
-/// pulled out as a pure function so both agree and so the
-/// index-flip math is unit-testable without a live `Frame`.
-fn list_display_position(
-    selected_data_idx: Option<usize>,
-    real_count: usize,
-    is_panes: bool,
-) -> Option<usize> {
-    if real_count == 0 {
-        return None;
-    }
-    selected_data_idx.map(|data_idx| {
-        if is_panes {
-            data_idx + 1
-        } else {
-            real_count.saturating_sub(data_idx)
-        }
-    })
+/// One-based position from the top for the title and scrollbar.
+fn list_display_position(selected_data_idx: Option<usize>, real_count: usize) -> Option<usize> {
+    selected_data_idx.filter(|&idx| idx < real_count).map(|idx| real_count - idx)
 }
 
 /// Given the same `(selected, offset, viewport, total)` inputs
@@ -5530,80 +5515,16 @@ fn list_visible_window(
 fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     let merged = app.merged_rows();
 
-    // Rows are stored newest-first; for display we want oldest at
-    // the top and newest at the bottom, so the CONCEPTUAL (padding
-    // + reversed) list is what "rendered index" coordinates below
-    // refer to. We no longer materialize a `ListItem` for every
-    // entry in it up front — only for whichever slice of it
-    // `list_visible_window` says will actually be painted (see
-    // that function's doc comment for why).
-    //
-    // **Panes mode (`*`) is different.** The rows are produced by
-    // `fetch_session_panes_impl` as a tree: `workspace` header row,
-    // then its `pane` child rows, then the next workspace header,
-    // etc. The data order IS the display order — the tree must read
-    // top-to-bottom (header, then the panes it owns). Reversing it
-    // would put a workspace's pane rows ABOVE that workspace's header,
-    // which destroys the visual grouping. So panes mode skips the
-    // reversal and treats the rows as already display-ordered.
+    // Index zero sits at the bottom in every mode. A short list gets
+    // blank rows above it; a long one scrolls up from the last screen.
     let is_panes = app.is_panes_query();
     let real_count = merged.len();
-
-    // Bottom-align: when there are fewer real rows than the visible
-    // height, pad the top with empty items so the real rows sit at
-    // the bottom of the widget. `area.height` includes the top and
-    // bottom borders; subtract 2 for the content area.
-    //
-    // **Panes mode**: the tree reads top-to-bottom, so we DON'T pad
-    // the top — the rows sit at the top of the widget instead. The
-    // behavior matches the user's mental model of a tree view
-    // (header at the top, indentation underneath).
-    // Classic: a full box (top + bottom border). Modern: a single
-    // top rule carrying the title, so one more content row.
-    let visible_height = area
-        .height
-        .saturating_sub(Chrome::new().frame_rows()) as usize;
-    let pad = if is_panes {
-        0
-    } else {
-        visible_height.saturating_sub(real_count)
-    };
+    let visible_height = area.height.saturating_sub(Chrome::new().frame_rows()) as usize;
+    let pad = visible_height.saturating_sub(real_count);
     let total_conceptual = pad + real_count;
-
-    // The stored selection is in data coordinates (0 = newest).
-    // Map it to the rendered list coordinates where the newest item
-    // is the last real item.
-    //
-    // **Panes mode**: data index IS the rendered index (0 = first
-    // row at the top). No flip.
-    let rendered_idx = if is_panes {
-        app.list_state.selected()
-    } else {
-        app.list_state
-            .selected()
-            .map(|data_idx| pad + (real_count.saturating_sub(1) - data_idx))
-    };
-
-    // Always start the list from the bottom of the visible window.
-    // When the list fits within the visible height we pad with empty
-    // items above; when it is taller, we anchor the offset so the
-    // last entry sits at the bottom and the user scrolls upward to
-    // see older entries.
-    //
-    // **Panes mode**: anchor at the TOP — offset = 0 — so the first
-    // workspace header is the first visible row and the user can
-    // scroll DOWN to see more panes. The bottom-anchor logic for
-    // the reverse-sorted history list doesn't apply here.
-    let anchor_offset = if is_panes {
-        0
-    } else if real_count >= visible_height {
-        // Anchor at the bottom: offset = real_count - visible_height.
-        // This positions the newest entry at the bottom row and leaves
-        // older entries visible above as the user scrolls up.
-        real_count.saturating_sub(visible_height)
-    } else {
-        0
-    };
+    let selected_display_pos = list_display_position(app.list_state.selected(), real_count);
+    let rendered_idx = selected_display_pos.map(|pos| pad + pos - 1);
+    let anchor_offset = real_count.saturating_sub(visible_height);
 
     // The actual window of conceptual indices ratatui's `List`
     // would paint, given the anchor offset above and wherever the
@@ -5614,6 +5535,10 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     // point of `list_visible_window`.
     let (first_visible, last_visible) =
         list_visible_window(rendered_idx, anchor_offset, visible_height, total_conceptual);
+    // Convert the visible screen window back to bottom-first data indices,
+    // excluding padding. Highlighting, number keys and clicks share it.
+    let data_start = total_conceptual - last_visible;
+    let data_end = (total_conceptual - first_visible).min(real_count);
 
     // `tui.highlight`: batch-fill `command_highlight_cache` for any
     // not-yet-cached command text in the visible window, BEFORE
@@ -5631,16 +5556,8 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     if app.tui_highlight_enabled {
         let missing: Vec<String> = {
             let mut seen = std::collections::HashSet::new();
-            (first_visible..last_visible)
-                .filter(|&i| i >= pad)
-                .filter_map(|i| {
-                    let data_idx = if is_panes {
-                        i - pad
-                    } else {
-                        real_count.saturating_sub(1) - (i - pad)
-                    };
-                    merged.get(data_idx)
-                })
+            merged[data_start..data_end].iter()
+                .rev()
                 .filter(|r| r.mode == "command")
                 .map(|r| r.command.replace('\n', "↵").replace('\r', ""))
                 .filter(|cmd| {
@@ -5657,25 +5574,21 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     // `age_width` only needs to line up within what's actually on
     // screen, so derive it from the visible window instead of
     // scanning every row.
-    let age_width = (first_visible..last_visible)
-        .filter(|&i| i >= pad)
-        .filter_map(|i| {
-            let data_idx = if is_panes {
-                i - pad
-            } else {
-                real_count.saturating_sub(1) - (i - pad)
-            };
-            merged.get(data_idx)
-        })
-        .filter(|r| r.timestamp > 0)
-        .map(|r| format_diff(r.timestamp).chars().count())
-        .max()
-        .unwrap_or(3)
-        .max(3);
+    let age_width = if is_panes {
+        0 // The picker shows recency after the destination, not in a column.
+    } else {
+        (first_visible.max(pad)..last_visible)
+            .filter_map(|i| merged.get(real_count.saturating_sub(1) - (i - pad)))
+            .filter(|r| r.timestamp > 0)
+            .map(|r| format_diff(r.timestamp).chars().count())
+            .max()
+            .unwrap_or(3)
+            .max(3)
+    };
 
     let shortcut_list = is_panes && crate::tui::in_shortcut_list(app);
     let jump_targets = if is_panes && !shortcut_list {
-        crate::tui::panes_jump_targets(merged, first_visible, last_visible)
+        crate::tui::panes_jump_targets(merged, data_start, data_end)
     } else {
         Vec::new()
     };
@@ -5688,15 +5601,7 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     // Screen row (inside the frame) -> data index, for mouse
     // click / hover hit-testing in `App::handle_mouse_event`.
     let row_map: Vec<Option<usize>> = (first_visible..last_visible)
-        .map(|i| {
-            if i < pad {
-                None
-            } else if is_panes {
-                Some(i - pad)
-            } else {
-                Some(real_count.saturating_sub(1) - (i - pad))
-            }
-        })
+        .map(|i| (i >= pad).then_some(total_conceptual - 1 - i))
         .collect();
     let hover_row = app.hover_row;
     // Modern: cut overflowing rows with `…` instead of letting the
@@ -5705,16 +5610,9 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     let row_width = (area.width as usize)
         .saturating_sub(1)
         .saturating_sub(usize::from(real_count > visible_height));
-    let items: Vec<ListItem> = (first_visible..last_visible)
-        .map(|i| {
-            if i < pad {
-                ListItem::new("")
-            } else {
-                let data_idx = if is_panes {
-                    i - pad
-                } else {
-                    real_count.saturating_sub(1) - (i - pad)
-                };
+    let items: Vec<ListItem> = row_map.iter()
+        .map(|&idx| {
+            if let Some(data_idx) = idx {
                 let r = &merged[data_idx];
                 let is_selected = app.list_state.selected() == Some(data_idx);
                 let mut line = render_row(r, app, is_selected, age_width);
@@ -5746,11 +5644,8 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
                     line.spans.insert(0, Span::styled(badge, style));
                 }
                 if is_panes && r.mode != "workspace" {
-                    // Last child of its group: the next row is a
-                    // header (or there is none), so close the branch.
-                    let next_is_child = merged
-                        .get(data_idx + 1)
-                        .is_some_and(|n| n.mode != "workspace");
+                    // The row below this one has the preceding data index.
+                    let next_is_child = data_idx > 0 && merged[data_idx - 1].mode != "workspace";
                     if !next_is_child
                         && let Some(sp) = line.spans.iter_mut().find(|sp| sp.content.contains(tree_mid()))
                     {
@@ -5769,6 +5664,8 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
                 } else {
                     ListItem::new(line)
                 }
+            } else {
+                ListItem::new("")
             }
         })
         .collect();
@@ -5795,16 +5692,6 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     // title reflects the data source, not the
     // pane layout.
     let active_mode = crate::tui::mode::active_mode(app);
-    // Selected row's 1-based position in NATURAL top-to-bottom
-    // reading order (oldest-at-top for the history list, or
-    // tree order for panes mode) — NOT the raw data index, which
-    // is newest-first (0 = newest) for every mode except panes.
-    // `app.list_state.selected()` still holds the PREVIOUS
-    // frame's data index at this point (it's only overwritten
-    // at the end of this function), so this reads the position
-    // the user is currently looking at.
-    let selected_display_pos =
-        list_display_position(app.list_state.selected(), real_count, is_panes);
     // A locked `--glob-complete-dir` picker still runs on the files
     // (`/`) prefix internally (see `FilePickerKind`), so
     // `ModeKind::list_title()` would otherwise say "Files" even
@@ -5812,6 +5699,8 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     // match what's actually on screen.
     let list_title_label = if app.is_directory_picker() {
         "Directories"
+    } else if is_panes {
+        "Session picker"
     } else {
         active_mode.list_title()
     };
@@ -5902,25 +5791,7 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     }
     app.list_row_map = row_map;
 
-    // Map the (pre-render, full conceptual-coordinate) selection
-    // back into app.list_state in data coordinates. `rendered_idx`
-    // rather than `render_state.selected()` (which is relative to
-    // `first_visible`, not the full conceptual list) since ratatui
-    // doesn't itself mutate `.selected()` during render — only
-    // `.offset()`, which this function no longer even reads back
-    // (see `list_visible_window`'s doc comment).
-    let data_idx = rendered_idx.and_then(|ri| {
-        if ri < pad {
-            None
-        } else {
-            let real = ri - pad;
-            if is_panes {
-                Some(real)
-            } else {
-                Some(real_count.saturating_sub(1) - real)
-            }
-        }
-    });
+    let data_idx = app.list_state.selected().filter(|&idx| idx < real_count);
 
     // Maintain a separate selection index for the "all labeled" view so
     // that switching back and forth between the two panes preserves the
@@ -5933,7 +5804,7 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
         app.list_state.select(data_idx);
     }
     if is_panes {
-        app.panes_visible = (first_visible, last_visible);
+        app.panes_visible = (data_start, data_end);
     }
 
     if real_count == 0 {
@@ -6210,6 +6081,9 @@ pub(crate) fn render_row<'a>(
     // reserving their column width with a dim `.` placeholder no
     // mode but the relevant one ever lights up.
     let active_mode = crate::tui::mode::active_mode(app);
+    if active_mode == crate::tui::mode::ModeKind::Panes {
+        return render_picker_row(app, row);
+    }
 
     // No timestamp (config-defined rows, group headers): blank age.
     let age = if row.timestamp > 0 { format_diff(row.timestamp) } else { String::new() };
@@ -6461,160 +6335,6 @@ pub(crate) fn render_row<'a>(
         spans.push(tmux_span);
     }
 
-    // The `*`-mode list now has a
-    // **tree** layout:
-    //   workspace_header
-    //     · pane_row
-    //     · pane_row
-    //   workspace_header
-    //     · pane_row
-    // For `pane` rows,
-    // prepend an indent + a
-    // tree connector (`  · `)
-    // so the pane is visually
-    // grouped under its
-    // workspace header above.
-    // The old `[label]` badge
-    // that identified the
-    // workspace per-row is no
-    // longer needed — the
-    // workspace header row
-    // above already provides
-    // that context, and the
-    // indent makes the
-    // grouping clear.
-    //
-    // For `workspace` rows,
-    // prepend a bold
-    // `# ` marker (same
-    // convention as the
-    // directories-mode
-    // header rows) so the
-    // user can tell at a
-    // glance that this is a
-    // workspace-level row,
-    // not a pane. Selecting
-    // The `*`-mode tree groups
-    // rows visually. Every row
-    // gets a tree-position
-    // marker (so the connector
-    // is consistent for both
-    // unfiltered and filtered
-    // views), then the row's
-    // primary content. The
-    // markers are:
-    //   - `workspace` rows: a
-    //     bold `# ` accent prefix
-    //     identifying the
-    //     workspace as the
-    //     group header.
-    //   - `pane` / `session` /
-    //     `host` rows: `  · ` to
-    //     indent them under
-    //     their parent.
-    if app.is_panes_query() && row.mode != "workspace" && row.mode != "pane"
-        && (row.mode == "session" || row.mode == "host" || row.mode == "directory")
-    {
-        // A child of a `Directories` / `hosts` header. The middle
-        // connector here; `draw_list` turns the last child's into the
-        // closing one.
-        spans.push(Span::styled(format!("  {} ", tree_mid()), Theme::dim()));
-    } else if row.mode == "pane" {
-        // Live panes are two levels deep: `Sessions` -> `<workspace>`
-        // -> pane, so they indent one step further than the
-        // `session`/`host` rows that sit directly under their header.
-        spans.push(Span::styled(format!("    {} ", tree_mid()), Theme::dim()));
-    } else if row.mode == "workspace" && row.source == "workspace" {
-        // An individual live workspace, nested one level under the
-        // synthetic `Sessions` header (`insert_sessions_group_header`
-        // in `mode/panes.rs`): a filled dot, in the agent-waiting
-        // color when an agent there is waiting for input.
-        spans.push(Span::styled(
-            format!("  {} ", glyphs().live),
-            Style::default().fg(session_row_color(row)).add_modifier(Modifier::BOLD),
-        ));
-    } else if row.mode == "workspace" {
-        // A collapsible group header: the synthetic `Sessions` wrapper
-        // (`source == "workspace-group"`), or the `Directories`/`hosts`
-        // sections. `Enter` toggles `app.collapsed_pane_groups` and the
-        // disclosure triangle shows the state. Info color (not accent),
-        // distinct from the running-pane marker.
-        let disclosure = if app.collapsed_pane_groups.contains(&row.command) {
-            format!("{} ", glyphs().disclosure_closed)
-        } else {
-            format!("{} ", glyphs().disclosure_open)
-        };
-        spans.push(Span::styled(
-            disclosure,
-            Style::default().fg(Theme::info_color()).add_modifier(Modifier::BOLD),
-        ));
-    }
-
-    // For `host` rows in the `*`-mode tree, show a small background
-    // ICMP-reachability dot before the host name: green (`app.
-    // host_reachable` has `true`) when the last ping succeeded, red for
-    // `false`, dim while the background monitor (`App::
-    // spawn_host_reachability_monitor`) hasn't completed a first ping
-    // yet. Keyed by `row.command`, which for a host row is the
-    // configured display name (`HostDef::name`) — see `Config::hosts`.
-    if row.mode == "host" {
-        let (glyph, style) = match app.host_reachable.get(&row.command) {
-            Some(true) => (format!("{} ", glyphs().live), Theme::success()),
-            Some(false) => (format!("{} ", glyphs().live), Theme::error()),
-            None => ("o ".to_string(), Theme::dim()),
-        };
-        spans.push(Span::styled(glyph, style));
-    }
-
-    // For `pane` rows in the
-    // `*`-mode tree, show the
-    // parent workspace /
-    // session name as a chip
-    // after the tree connector
-    // and BEFORE the row's
-    // command text. This is
-    // what the user asked for:
-    // "the workspace (herdr) or
-    // session name (tmux) should
-    // be added to the panes as
-    // well". The badge is
-    // important when:
-    //   - the user filters the
-    //     list down to a single
-    //     workspace (the
-    //     header is still
-    //     visible, but the
-    //     `· ` indent alone
-    //     doesn't say which
-    //     workspace it belongs
-    //     to);
-    //   - the user types a token
-    //     that matches a pane
-    //     command — the
-    //     group-aware filter
-    //     keeps the parent
-    //     header, but having
-    //     the label visible on
-    //     every pane row
-    //     makes scanning a
-    //     long list easier.
-    // The chip uses the
-    // `info` slot's colour (the
-    // same blue the `+`-output
-    // mode uses) so it's
-    // visually distinct from
-    // the row's command /
-    // cwd content.
-    if row.mode == "pane" && !row.workspace_label.is_empty() {
-        spans.push(Span::styled(
-            format!("[{}] ", row.workspace_label),
-            Style::default()
-                .fg(Theme::badge_fg_color())
-                .bg(Theme::info_color())
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-
     // Highlight query matches
     // inside `row.command`.
     // When the query is a regex
@@ -6721,68 +6441,8 @@ pub(crate) fn render_row<'a>(
                 .add_modifier(Modifier::BOLD),
         ));
     }
-    // For `workspace` rows in
-    // the `*`-mode tree,
-    // render the label (a
-    // workspace id like `wA`
-    // or a tmux session name)
-    // bold + accent so it
-    // visually stands out as a
-    // header above its pane
-    // children. Other rows use
-    // the normal highlight path.
-    if row.mode == "workspace" {
-        // Info color — see the `# ` marker span above for why this
-        // isn't accent (kept in sync with it so the marker + label
-        // read as one consistently-colored heading).
-        spans.push(Span::styled(
-            format!("{} ", cmd_display),
-            Style::default()
-                .fg(session_row_color(row))
-                .add_modifier(Modifier::BOLD),
-        ));
-    } else if row.mode == "pane" && !row.command.is_empty() {
-        // A pane actually running something (`current_command` is
-        // non-empty — an agent, a build, an editor, anything other
-        // than a bare idle shell prompt) gets a much more dominant
-        // treatment than the plain text every other row uses: a
-        // leading `▶ ` marker plus bold + the highlight color, so a
-        // busy pane jumps out immediately when scanning a long `*`
-        // panes-mode list. An idle pane (empty `current_command`,
-        // `cmd_display` empty) falls through to the plain path below
-        // and stays visually quiet — there's nothing running to draw
-        // attention to. Bypasses `highlight_matches`/
-        // `highlight_regex_matches` (same as the `workspace` branch
-        // above) rather than layering search-match bolding on top —
-        // those helpers have no base-style parameter, and the running
-        // marker is the more important signal here.
-        // An agent waiting for input swaps the `▶` for `⏸` and the
-        // highlight color for the agent-waiting color, so the panes
-        // that need the user stand out from the busy ones.
-        let (marker, color) = if row.agent_waiting {
-            (glyphs().waiting, Theme::agent_waiting_color())
-        } else {
-            (glyphs().running, Theme::highlight_color())
-        };
-        spans.push(Span::styled(
-            format!("{marker} {} ", cmd_display),
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
-        ));
-    } else if app.is_regex_query() {
-        let mut text_spans = highlight_regex_matches(&cmd_display, app.query_regex.as_ref());
-        if row.mode == "pane" {
-            // A pane's name is always bold, even when it doesn't
-            // take the dominant `▶`-marker branch above (an idle
-            // pane with an empty `current_command`, so there's
-            // nothing here to render anyway — this just guarantees
-            // the rule holds regardless of how a pane row got here,
-            // rather than being an incidental side effect of the
-            // running-marker styling).
-            for s in &mut text_spans {
-                s.style = s.style.add_modifier(Modifier::BOLD);
-            }
-        }
-        spans.extend(text_spans);
+    if app.is_regex_query() {
+        spans.extend(highlight_regex_matches(&cmd_display, app.query_regex.as_ref()));
     } else {
         // `tui.highlight`: use the cached syntax-highlighted
         // spans instead of the plain/matched-substring rendering,
@@ -6797,7 +6457,7 @@ pub(crate) fn render_row<'a>(
         // window by `draw_list`'s batch pre-pass (see its call
         // site), so this is a cache lookup only — never a
         // highlighter call from inside the per-row render path.
-        let mut text_spans = if app.tui_highlight_enabled
+        let text_spans = if app.tui_highlight_enabled
             && row.mode == "command"
             && app.query.trim().is_empty()
             && let Some(cached) = app
@@ -6821,11 +6481,6 @@ pub(crate) fn render_row<'a>(
             // first didn't (with a two-word query, "only the last word").
             highlight_matches(&cmd_display, app.search_body())
         };
-        if row.mode == "pane" {
-            for s in &mut text_spans {
-                s.style = s.style.add_modifier(Modifier::BOLD);
-            }
-        }
         spans.extend(text_spans);
     }
 
@@ -7276,6 +6931,113 @@ fn draw_details(f: &mut Frame, app: &App, area: Rect) {
         Paragraph::new(lines).block(block).wrap(Wrap { trim: false }),
         area,
     );
+}
+
+/// Use the same target lookup as Enter. A saved name may already be open,
+/// even when its pane has changed directories since it was created.
+fn picker_switches(app: &App, row: &HistoryRow) -> bool {
+    match row.mode.as_str() {
+        "session" => app.saved_session_pane(&row.command).is_some(),
+        "host" => app.saved_host_pane(row).is_some(),
+        "directory" => !row.session_id.is_empty(),
+        _ => true,
+    }
+}
+
+fn render_picker_row<'a>(app: &App, row: &'a HistoryRow) -> Line<'a> {
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+    if super::is_pane_group(row) {
+        let marker = if app.collapsed_pane_groups.contains(&row.command) {
+            glyphs().disclosure_closed
+        } else {
+            glyphs().disclosure_open
+        };
+        let title = match row.source.as_str() {
+            "workspace-group" => "Running sessions",
+            "sessions" => "Saved directories",
+            "hosts" => "SSH hosts",
+            "zoxide" => "Recent directories (zoxide)",
+            "worktree" => "Git worktrees",
+            _ => &row.command,
+        };
+        return Line::from(Span::styled(format!("{marker} {title}"), bold.fg(Theme::info_color())));
+    }
+
+    let mut spans = Vec::with_capacity(7);
+    let name = if row.command.contains(['\n', '\r']) {
+        std::borrow::Cow::Owned(row.command.replace('\n', "↵").replace('\r', ""))
+    } else {
+        std::borrow::Cow::Borrowed(row.command.as_str())
+    };
+    if row.mode == "pane" {
+        spans.push(Span::styled(format!("    {} ", tree_mid()), Theme::dim()));
+        if !name.is_empty() {
+            let (marker, color) = if row.agent_waiting {
+                (glyphs().waiting, Theme::agent_waiting_color())
+            } else {
+                (glyphs().running, Theme::highlight_color())
+            };
+            spans.push(Span::styled(format!("{marker} {name}  "), bold.fg(color)));
+        }
+        spans.push(Span::styled(row.comment.as_str(), Theme::dim()));
+        return Line::from(spans);
+    }
+
+    if row.mode == "workspace" {
+        let style = bold.fg(session_row_color(row));
+        spans.push(Span::styled(format!("  {} Switch  ", glyphs().live), style));
+        let mut label = name.as_ref();
+        if app.multiplexer.kind() == Some(crate::multiplexer::MultiplexerKind::Rex) {
+            let (host, _) = crate::multiplexer::rex::split_target(&row.session_id);
+            if let Some(host) = host {
+                label = label.strip_prefix(host).and_then(|s| s.strip_prefix(':')).unwrap_or(label);
+                spans.push(Span::styled(format!("[{host}] "), Theme::accent()));
+            } else {
+                spans.push(Span::styled("[local] ", Theme::dim()));
+            }
+        }
+        spans.push(Span::styled(label.to_string(), style));
+    } else {
+        if !super::in_shortcut_list(app) {
+            spans.push(Span::styled(format!("  {} ", tree_mid()), Theme::dim()));
+        }
+        spans.push(if picker_switches(app, row) {
+            Span::styled("Switch  ", Theme::accent())
+        } else {
+            Span::styled("Create  ", Theme::success())
+        });
+        if row.mode == "host" {
+            let (marker, style) = match app.host_reachable.get(&row.command) {
+                Some(true) => (glyphs().live, Theme::success()),
+                Some(false) => (glyphs().live, Theme::error()),
+                None => ("o", Theme::dim()),
+            };
+            spans.push(Span::styled(format!("{marker} "), style));
+        }
+        spans.extend(if app.is_regex_query() {
+            highlight_regex_matches(&name, app.query_regex.as_ref())
+        } else if app.is_fuzzy_query() {
+            highlight_fuzzy_matches(&name, app.search_body())
+        } else {
+            highlight_matches(&name, app.search_body())
+        });
+    }
+
+    // A configured command is startup behavior, not the destination.
+    // Keep it in Details and put the directory or SSH target beside the name.
+    let detail = match row.mode.as_str() {
+        "session" => crate::util::shorten_home_path(&row.directory, &app.home_list),
+        "host" => std::borrow::Cow::Borrowed(row.directory.as_str()),
+        _ => std::borrow::Cow::Borrowed(row.comment.as_str()),
+    };
+    if !detail.is_empty() && detail != row.command {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(detail, Theme::dim()));
+    }
+    if row.timestamp > 0 && row.mode != "workspace" {
+        spans.push(Span::styled(format!("  {}", format_diff(row.timestamp)), Theme::dimmer()));
+    }
+    Line::from(spans)
 }
 
 /// Heading color for a `workspace` row in the `*` view: the
@@ -8854,7 +8616,12 @@ fn draw_output_preview(f: &mut Frame, app: &App, area: Rect) {
     let visible_height = block.inner(area).height as usize;
     let total_lines = preview_lines.len();
     let max_scroll = total_lines.saturating_sub(visible_height);
-    let scroll = (row.preview_scroll as usize).min(max_scroll);
+    // A live pane's newest output is at the end, so pin it there.
+    let scroll = if super::mode::panes::preview_pane_id(row).is_some() {
+        max_scroll
+    } else {
+        (row.preview_scroll as usize).min(max_scroll)
+    };
     let paragraph = Paragraph::new(preview_lines)
         .block(block)
         .scroll((scroll as u16, 0))
@@ -9051,6 +8818,8 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     // `pos/total`; `app.rows` is the raw pre-dedup fetch.
     let n = app.merged_rows.len();
     let mut count = match n {
+        1 if app.is_panes_query() => "1 row".to_string(),
+        _ if app.is_panes_query() => format!("{n} rows"),
         0 => "0 matches".to_string(),
         1 => "1 match".to_string(),
         x => format!("{} matches", x),
@@ -9130,37 +8899,13 @@ mod tests {
     };
     use crate::tui::theme::glyphs::glyphs;
 
-    /// History-mode (non-panes) rows are stored newest-first
-    /// (data index 0 = newest), but the list DISPLAYS them
-    /// oldest-at-top. So data index 0 (newest) is the LAST
-    /// on-screen position (`real_count`), and the last data
-    /// index (oldest) is on-screen position 1.
     #[test]
-    fn list_display_position_flips_index_for_history_mode() {
-        // 5 rows, data index 0 (newest) -> on-screen position 5
-        // (bottom-most).
-        assert_eq!(list_display_position(Some(0), 5, false), Some(5));
-        // data index 4 (oldest) -> on-screen position 1 (top-most).
-        assert_eq!(list_display_position(Some(4), 5, false), Some(1));
-        // A middle index.
-        assert_eq!(list_display_position(Some(2), 5, false), Some(3));
-    }
-
-    /// Panes mode is already top-to-bottom (tree order), so the
-    /// data index maps directly to the 1-based on-screen position
-    /// with no flip.
-    #[test]
-    fn list_display_position_is_unflipped_for_panes_mode() {
-        assert_eq!(list_display_position(Some(0), 5, true), Some(1));
-        assert_eq!(list_display_position(Some(4), 5, true), Some(5));
-    }
-
-    /// No selection or an empty list both yield `None` — the
-    /// title falls back to just the total count, no "N/M" suffix.
-    #[test]
-    fn list_display_position_none_when_unselected_or_empty() {
-        assert_eq!(list_display_position(None, 5, false), None);
-        assert_eq!(list_display_position(Some(0), 0, false), None);
+    fn list_display_position_counts_from_the_top() {
+        assert_eq!(list_display_position(Some(0), 5), Some(5));
+        assert_eq!(list_display_position(Some(4), 5), Some(1));
+        assert_eq!(list_display_position(Some(2), 5), Some(3));
+        assert_eq!(list_display_position(None, 5), None);
+        assert_eq!(list_display_position(Some(0), 0), None);
     }
 
     use super::list_visible_window;

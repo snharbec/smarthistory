@@ -1324,7 +1324,8 @@ export SMARTHISTORY_MULTIPLEXER=herdr
 With `multiplexer=rex`, also list the sessions of your other Rex hosts (the
 ones `rex hosts` shows) in the `*` panes view. `all` takes every host; a list
 such as `lphar,PROXMOX` takes only those labels. Remote sessions appear as
-`host:label`, and selecting one of their panes shows it in your Rex app. See
+`[host] label` alongside `[local]` sessions. Select a session or pane to
+show it in your Rex app. See
 [docs/multiplexer.md](multiplexer.md#remote-hosts).
 
 ```ini

@@ -980,7 +980,7 @@ Add the selected row's directory as a new `session.<key>` entry. Opens a
 multi-field dialog (Name, Dir, Exec) that writes the entry to
 `~/.config/smarthistory/sessions` (creating the file if it doesn't exist yet)
 and reloads the in-memory session list. The new session appears in the `*` panes
-view under the `# Directories` header (renamed from `# sessions` — see
+view under **Saved directories** (see
 [`panes.md`](modes/panes.md#configured-groups-directories-and-hosts)).
 
 ### `AddHost`
@@ -1437,9 +1437,8 @@ anything else.
 | Default key  | `F7`                       |
 | Category     | panes                      |
 
-Filter the `*`-mode panes view to show only live multiplexer panes (hide
-`# Directories` and `# hosts`). Pressing the key again (when already filtered to
-Windows) resets to `All`.
+Show running sessions with their individual panes. Press the key again to
+return to the session overview.
 
 ### `FilterPanesHosts`
 
@@ -1450,7 +1449,7 @@ Windows) resets to `All`.
 | Default key  | `F8`                     |
 | Category     | panes                    |
 
-Filter the `*`-mode panes view to show only the `# hosts` block. Pressing the
+Filter the `*`-mode picker to show only **SSH hosts**. Pressing the
 key again resets to `All`.
 
 ### `FilterPanesSessions`
@@ -1462,7 +1461,7 @@ key again resets to `All`.
 | Default key  | `F9`                           |
 | Category     | panes                          |
 
-Filter the `*`-mode panes view to show only the `# Directories` block (config
+Filter the `*`-mode picker to show only **Saved directories** (config
 key and value stay `sessions` for backward compatibility — `directories` /
 `directory` / `dir` / `dirs` are also accepted as `--panes-filter` values).
 Pressing the key again resets to `All`.
