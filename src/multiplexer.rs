@@ -82,6 +82,39 @@ use crate::tui::herdr_snapshot_debug_log;
 
 pub mod rex;
 
+/// A full live snapshot, or the result of one independent Rex server
+/// probe. A slow host must not hold back the rest of the picker.
+pub(crate) enum PaneUpdate {
+    Snapshot(Vec<CurrentPaneInfo>),
+    RexHost { host: Option<String>, panes: Vec<CurrentPaneInfo> },
+}
+
+impl PaneUpdate {
+    pub(crate) fn apply(self, rows: &mut Vec<CurrentPaneInfo>) -> bool {
+        match self {
+            Self::Snapshot(next) => {
+                if *rows == next {
+                    return false;
+                }
+                *rows = next;
+            }
+            Self::RexHost { host, panes } => {
+                let on_host = |p: &CurrentPaneInfo| rex::split_target(&p.pane_id).0 == host.as_deref();
+                if rows.iter().filter(|p| on_host(p)).eq(&panes) {
+                    return false;
+                }
+                rows.retain(|p| !on_host(p));
+                if host.is_none() {
+                    rows.splice(..0, panes);
+                } else {
+                    rows.extend(panes);
+                }
+            }
+        }
+        true
+    }
+}
+
 /// Which multiplexer the TUI should
 /// target for directory switching.
 ///
@@ -702,6 +735,12 @@ pub struct CurrentPaneInfo {
     /// the foreground program reports; tmux: never set.
     #[serde(default)]
     pub agent_waiting: bool,
+    /// The pane its session shows when switched to: the focused pane
+    /// of the active window. The `*` view previews this one on the
+    /// session's row. Rex and herdr set it; without it (tmux, or an
+    /// unfocused herdr workspace) the first listed pane stands in.
+    #[serde(default)]
+    pub active: bool,
 }
 
 /// Whether a herdr `agent_status` / Rex `program_status` state means
@@ -962,6 +1001,7 @@ fn tmux_list_panes_parse(stdout: &[u8], current_pane: &str) -> Vec<CurrentPaneIn
             current_command,
             is_last,
             agent_waiting: false,
+            active: false,
         });
     }
     out
@@ -1135,8 +1175,7 @@ fn run_bounded_without(
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    let _ = child.wait();
-    Some(buf)
+    child.wait().ok()?.success().then_some(buf)
 }
 
 impl MultiplexerBackend for TmuxBackend {
@@ -1510,6 +1549,8 @@ fn herdr_run_json(args: &[&str]) -> Option<serde_json::Value> {
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 struct HerdrPaneRecord {
+    /// herdr's own focus flag for the pane.
+    focused: bool,
     pane_id: String,
     workspace_id: String,
     /// The pane's tab id
@@ -2229,6 +2270,7 @@ fn parse_herdr_pane_list(json: &serde_json::Value) -> Vec<HerdrPaneRecord> {
             cwd: effective_cwd,
             agent,
             agent_waiting,
+            focused: p.get("focused").and_then(|v| v.as_bool()).unwrap_or(false),
         });
     }
     out
@@ -2494,6 +2536,7 @@ impl MultiplexerBackend for HerdrBackend {
                     // `panes_for_caller`.
                     is_last: false,
                     agent_waiting: r.agent_waiting,
+                    active: r.focused,
                 }
             })
             .collect()

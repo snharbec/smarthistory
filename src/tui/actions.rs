@@ -1501,6 +1501,34 @@ impl App {
         });
     }
 
+    // Rendering and Enter must agree: a saved session matches by name,
+    // not by cwd. Several named sessions may share the same directory.
+    pub(super) fn saved_session_pane(&self, name: &str) -> Option<&str> {
+        self.tmux_windows.iter()
+            .find(|w| w.workspace_label == name.trim())
+            .map(|w| w.pane_id.as_str())
+    }
+
+    fn pane_host_def(&self, row: &HistoryRow) -> Option<&HostDef> {
+        // Host rows are sorted by recency; their synthetic ids retain config order.
+        self.host_defs.get((-row.id - 25_001) as usize)
+    }
+
+    pub(super) fn saved_host_pane(&self, row: &HistoryRow) -> Option<&str> {
+        let def = self.pane_host_def(row)?;
+        let target = if def.hostname.is_empty() { &def.host } else { &def.hostname };
+        let tmux = self.multiplexer.name() == "tmux";
+        self.tmux_windows.iter().find(|w| {
+            if tmux {
+                w.current_command.starts_with("ssh")
+                    && (w.current_command.contains(&row.directory) || w.current_command.contains(target))
+            } else {
+                w.workspace_label == row.command
+                    || w.workspace_label.strip_prefix("host:") == Some(row.command.as_str())
+            }
+        }).map(|w| w.pane_id.as_str())
+    }
+
     /// Stage the panes (`*`) mode selection.
     ///
     /// Extracted from the legacy monolithic
@@ -1570,10 +1598,7 @@ impl App {
                 // of which was ever a real focusable target, so this
                 // replaces a staged command that always silently
                 // failed with something actually useful.
-                if matches!(
-                    row.source.as_str(),
-                    "workspace-group" | "sessions" | "hosts" | "zoxide" | "worktree"
-                ) {
+                if is_pane_group(row) {
                     self.toggle_pane_group_collapsed(&row.command.clone());
                     return;
                 }
@@ -1694,7 +1719,7 @@ impl App {
                 }
             }
             "session" => {
-                let name = row.command.clone().trim().to_string();
+                let name = row.command.trim();
                 let dir = row.directory.clone();
                 let exec = row.comment.clone();
                 let quoted_exec = crate::util::shell_quote(&exec);
@@ -1711,26 +1736,8 @@ impl App {
                 } else {
                     abs.clone()
                 };
-                let quoted_label = crate::util::shell_quote(&name);
-                // Check if a workspace with a matching LABEL already
-                // exists. The session's display name (e.g.
-                // `Proxmox`, `Downloads`) is matched against the
-                // workspace's `workspace_label` (the human-readable
-                // name from `herdr workspace list`'s `label` field).
-                // This is different from the host matcher (which
-                // matches by label too) and from the old directory-
-                // based matcher (which checked if any pane's cwd
-                // matched the session's `dir` — that was too
-                // broad: a pane running in the same directory but
-                // under a different workspace label would falsely
-                // match, preventing the user from creating a new
-                // dedicated workspace).
-                let existing = self
-                    .tmux_windows
-                    .iter()
-                    .find(|w| w.workspace_label == name)
-                    .map(|w| w.pane_id.clone());
-                let cmd = if let Some(ref pane_id) = existing {
+                let quoted_label = crate::util::shell_quote(name);
+                let cmd = if let Some(pane_id) = self.saved_session_pane(name) {
                     // Workspace exists — focus it (+ optionally exec).
                     if self.multiplexer.name() == "herdr" {
                         let ws_id = pane_id.split(':').next().unwrap_or(pane_id);
@@ -1765,7 +1772,7 @@ impl App {
                     } else {
                         let base = self
                             .multiplexer
-                            .create_command(std::path::Path::new(&abs), &name)
+                            .create_command(std::path::Path::new(&abs), name)
                             .unwrap_or_default();
                         if exec.is_empty() {
                             base
@@ -1792,20 +1799,7 @@ impl App {
                 // `host_defs` index
                 // directly).
                 let display_name = row.command.clone();
-                let connection_string = row.directory.clone();
-                // The synthetic id
-                // scheme is
-                // `-25_000 - <position>` (set by
-                // `fetch_session_panes_impl`),
-                // so the
-                // position in
-                // `self.hosts` /
-                // `self.host_defs` is
-                // `-row.id - 25_000 - 1`
-                // (0-indexed).
-                let host_pos = (-row.id - 25_000 - 1) as usize;
-                let host_def = self.host_defs.get(host_pos).cloned();
-                let host_def = match host_def {
+                let host_def = match self.pane_host_def(row) {
                     Some(d) => d,
                     None => {
                         // The id
@@ -1832,61 +1826,9 @@ impl App {
                 // the flags that are actually set. Shared with
                 // `smarthistory pane-exec` via `HostDef::ssh_command`.
                 let ssh_body = host_def.ssh_command();
-                let target = if host_def.hostname.is_empty() {
-                    host_def.host.clone()
-                } else {
-                    host_def.hostname.clone()
-                };
                 let quoted_body = crate::util::shell_quote(&ssh_body);
                 let exec = host_def.exec.clone();
-                // Match against
-                // existing
-                // workspaces. tmux:
-                // any pane whose
-                // `current_command`
-                // starts with
-                // `ssh` and contains
-                // the connection
-                // string. herdr:
-                // any workspace
-                // whose
-                // `workspace_label`
-                // matches the host's
-                // display name
-                // (herdr's
-                // foreground-command
-                // field is empty).
-                let existing_pane_id: Option<String> = if self.multiplexer.name() == "tmux" {
-                    self.tmux_windows
-                        .iter()
-                        .find(|w| {
-                            w.current_command.starts_with("ssh")
-                                && (w.current_command.contains(&connection_string)
-                                    || w.current_command.contains(&target))
-                        })
-                        .map(|w| w.pane_id.clone())
-                } else {
-                    // herdr: match by
-                    // workspace
-                    // label. We
-                    // accept the
-                    // host's display
-                    // name OR a
-                    // `host:<name>`
-                    // label (the
-                    // user might
-                    // have manually
-                    // renamed the
-                    // workspace).
-                    self.tmux_windows
-                        .iter()
-                        .find(|w| {
-                            w.workspace_label == display_name
-                                || w.workspace_label == format!("host:{}", display_name)
-                        })
-                        .map(|w| w.pane_id.clone())
-                };
-                let cmd = if let Some(ref pane_id) = existing_pane_id {
+                let cmd = if let Some(pane_id) = self.saved_host_pane(row) {
                     // Workspace
                     // already
                     // exists —

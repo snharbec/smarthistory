@@ -1760,20 +1760,14 @@ pub(crate) struct App {
     /// per real snapshot (i.e. once per actual panes-list change),
     /// not once per tick.
     pane_cmdlines_spawned_for_snapshot: Option<u64>,
-    /// When the `*` rows were built from the shell server's cached
-    /// snapshot (`crate::mux_state`), the background live fetch that
-    /// replaces them if anything changed. See `process_live_panes`.
-    live_panes_request: Option<mpsc::Receiver<Vec<crate::multiplexer::CurrentPaneInfo>>>,
-    /// The unfiltered cached rows the current `session_panes` were
-    /// built from, compared against the live result.
-    panes_from_cache: Option<Vec<crate::multiplexer::CurrentPaneInfo>>,
-    /// A live result that differs from the cache, consumed by the next
-    /// `refresh_session_panes_impl`.
-    pending_live_panes: Option<Vec<crate::multiplexer::CurrentPaneInfo>>,
+    /// Background updates, including independent replies from Rex hosts.
+    live_panes_request: Option<mpsc::Receiver<crate::multiplexer::PaneUpdate>>,
+    /// Unfiltered snapshot, retained across query and configuration changes.
+    pane_snapshot: Option<Vec<crate::multiplexer::CurrentPaneInfo>>,
     /// herdr pane cmdlines from the cached snapshot (pane id → cmdline),
     /// used instead of the per-pane background lookup when complete.
     cached_pane_cmdlines: std::collections::HashMap<String, String>,
-    /// The `*`-mode rows on screen (data indices `first..end`),
+    /// The `*`-mode rows on screen (bottom-first data indices `first..end`),
     /// written by `draw_list`. The number keys (`panes_number_jump`)
     /// and the `1`..`9`, `0` badges both come from
     /// `panes_jump_targets` over this window, so they always agree.
@@ -3180,32 +3174,46 @@ impl App {
     /// would flash the row's tab id for a frame). A no-op outside the
     /// `*` mode.
     fn refetch_panes_rows_keep_previews(&mut self) {
-    if self.is_panes_query() {
+        if !self.is_panes_query() {
+            return;
+        }
         let mut old_previews: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
         for row in &self.rows {
-            if row.mode == "pane" && !row.preview.is_empty() {
-                old_previews.insert(row.session_id.clone(), row.preview.clone());
+            if let Some(pane) = crate::tui::mode::panes::preview_pane_id(row)
+                && !row.preview.is_empty()
+            {
+                old_previews.insert(pane.to_string(), row.preview.clone());
             }
         }
         self.rows = self.fetch().unwrap_or_default();
         // Restore the previews onto the
         // matching new rows.
         for row in self.rows.iter_mut() {
-            if row.mode == "pane"
-                && let Some(preview) = old_previews.get(&row.session_id)
+            if let Some(preview) = crate::tui::mode::panes::preview_pane_id(row)
+                .and_then(|pane| old_previews.get(pane))
             {
                 row.preview = preview.clone();
             }
         }
-        self.merged_rows = self.build_merged_rows();
-    }
-        // A live swap can shrink the list under the cursor.
-        let n = self.merged_rows.len();
-        if let Some(sel) = self.list_state.selected()
-            && sel >= n
-        {
-            self.list_state.select(n.checked_sub(1));
+        // New sessions can appear above a saved destination. Keep Enter
+        // pointing at the selected target, not its former screen position.
+        let merged = self.build_merged_rows();
+        let selected = self.selected_row().and_then(|old| {
+            merged.iter().position(|row| {
+                row.mode == old.mode && row.source == old.source
+                    && if matches!(old.mode.as_str(), "workspace" | "pane") {
+                        row.session_id == old.session_id
+                    } else {
+                        row.id == old.id
+                    }
+            })
+        });
+        self.merged_rows = merged;
+        if selected.is_some() {
+            self.list_state.select(selected);
+        } else {
+            self.select_initial_row();
         }
     }
 
@@ -3243,19 +3251,21 @@ impl App {
         let Some(rx) = self.live_panes_request.as_ref() else {
             return;
         };
-        let rows = match rx.try_recv() {
-            Ok(rows) => rows,
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.live_panes_request = None;
-                return;
+        let mut changed = false;
+        let snapshot = self.pane_snapshot.get_or_insert_default();
+        loop {
+            match rx.try_recv() {
+                Ok(update) => changed |= update.apply(snapshot),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.live_panes_request = None;
+                    break;
+                }
             }
-        };
-        self.live_panes_request = None;
-        if self.panes_from_cache.as_ref() == Some(&rows) {
+        }
+        if !changed {
             return;
         }
-        self.pending_live_panes = Some(rows);
         self.session_panes.clear();
         if self.is_panes_query() {
             crate::tui::mode::panes::refresh_session_panes(self);
@@ -5663,8 +5673,7 @@ impl App {
             collapsed_pane_groups: std::collections::HashSet::new(),
             pane_cmdlines_request: None,
             live_panes_request: None,
-            panes_from_cache: None,
-            pending_live_panes: None,
+            pane_snapshot: None,
             cached_pane_cmdlines: std::collections::HashMap::new(),
             panes_visible: (0, usize::MAX),
             panes_snapshot_id: 0,
@@ -6177,149 +6186,72 @@ impl App {
         crate::tui::mode::ensure_selected_context(self);
     }
 
-    /// Set the initial list
-    /// selection after a
-    /// `refresh()`. The
-    /// historical behavior
-    /// is to select row 0
-    /// (the newest entry in
-    /// the history list). For
-    /// panes mode (`*`),
-    /// row 0 is a workspace
-    /// header — the user
-    /// just searched for an
-    /// agent name (`*claude`)
-    /// and landed on the
-    /// workspace header
-    /// instead of the actual
-    /// `claude` pane they
-    /// wanted. The fix:
-    /// scan `merged_rows` for
-    /// the first `pane` row
-    /// whose `command` (the
-    /// agent name / cmdline)
-    /// matches the active
-    /// query, and select
-    /// that. Falls back to
-    /// row 0 when no pane
-    /// matches (the query
-    /// matched only the
-    /// workspace label, or
-    /// the user typed `*`
-    /// alone to see the
-    /// full tree).
-    ///
-    /// Why "first matching
-    /// pane" rather than
-    /// "last-touched pane":
-    /// the user is searching
-    /// for a specific agent
-    /// or process name, and
-    /// they want THAT pane.
-    /// The within-group sort
-    /// already puts the
-    /// last-touched pane on
-    /// top of its group; if
-    /// the user searches for
-    /// a different agent, we
-    /// honor the search.
+    /// Prefer an actionable destination over a collapsible heading.
+    /// A pane search should still land directly on the matching child.
     fn select_initial_row(&mut self) {
-        let n = self.merged_rows.len();
-        if n == 0 {
-            self.list_state.select(None);
-            return;
+        let selected = if self.is_panes_query() {
+            // Search the header-first tree, then locate the same destination
+            // in the bottom-first list. An empty filter needs no search.
+            self.initial_pane_row()
+                .and_then(|target| {
+                    self.merged_rows.iter().position(|row| {
+                        row.id == target.id && row.source == target.source && row.mode == target.mode
+                    })
+                })
+                .or_else(|| self.merged_rows.iter().position(|r| !is_pane_group(r)))
+                .or_else(|| (!self.merged_rows.is_empty()).then_some(0))
+        } else {
+            (!self.merged_rows.is_empty()).then_some(0)
+        };
+        self.list_state.select(selected);
+    }
+
+    fn initial_pane_row(&self) -> Option<&HistoryRow> {
+        use crate::tui::mode::panes;
+        let query = self.panes_pattern().trim();
+        if query.is_empty() {
+            return None;
         }
-        if self.is_panes_query()
-            && !self.panes_pattern().trim().is_empty()
-        {
-            // Pane / session / host mode + non-empty query: find
-            // the specific child row that actually matches, not
-            // the group header it's shown under. The user
-            // explicitly asked for this ("when I search for
-            // `claude` I want the `claude` pane selected, not the
-            // workspace header").
-            //
-            // In Substring mode this is group-scope-aware, using
-            // the SAME mechanism `panes::fetch` uses to decide
-            // what's even visible (`panes::compute_groups` +
-            // `panes::classify_pattern_tokens`): a token that's a
-            // substring of a group's own header label (a live
-            // workspace name, "Directories", or "hosts") scopes the
-            // search to that group's children instead of needing to
-            // literally appear in the matched row's own text. E.g.
-            // "note claude" against a `NoteSearch` workspace scopes
-            // to that workspace via "note" and then looks for
-            // "claude" among its panes — without this, "claude"
-            // alone would find the pane fine, but "note claude"
-            // would fail to find ANY row satisfying both tokens (no
-            // pane's own text contains "note") and fall back to
-            // selecting the header. A scope-only query (e.g. just
-            // "note" or "dir", no remaining content token) selects
-            // the scoped group's header instead of an arbitrary
-            // child, since there's nothing left to pick one by.
-            //
-            // Fuzzy/Regex mode has no group-scoping (see
-            // `panes::fetch`'s own scope limitation), so it falls
-            // back to the plain `query_matches_text` check against
-            // each child row's own command text, unchanged from
-            // before this feature existed.
-            if self.match_algorithm == MatchAlgorithm::Substring {
-                let groups = crate::tui::mode::panes::compute_groups(&self.merged_rows);
-                let (content_tokens, scoped_group_idxs) =
-                    crate::tui::mode::panes::classify_pattern_tokens(
-                        self.panes_pattern().trim(),
-                        self.is_case_sensitive(),
-                        &groups,
-                    );
-                let case_sensitive = self.is_case_sensitive();
-                if !content_tokens.is_empty() {
-                    let search_ranges: Vec<(usize, usize)> = match &scoped_group_idxs {
-                        Some(idxs) => {
-                            let mut sorted: Vec<&usize> = idxs.iter().collect();
-                            sorted.sort();
-                            sorted
-                                .into_iter()
-                                .map(|&i| (groups[i].start, groups[i].end))
-                                .collect()
-                        }
-                        None => vec![(0, self.merged_rows.len())],
-                    };
-                    for (start, end) in search_ranges {
-                        if let Some(rel_idx) = self.merged_rows[start..end].iter().position(|r| {
-                            r.mode != "workspace"
-                                && crate::tui::mode::panes::row_matches_content_tokens(
-                                    r,
-                                    &content_tokens,
-                                    case_sensitive,
-                                )
-                        }) {
-                            self.list_state.select(Some(start + rel_idx));
-                            return;
-                        }
-                    }
-                } else if let Some(idxs) = &scoped_group_idxs {
-                    let mut sorted: Vec<&usize> = idxs.iter().collect();
-                    sorted.sort();
-                    if let Some(&&i) = sorted.first() {
-                        self.list_state.select(Some(groups[i].start));
-                        return;
-                    }
-                }
-            } else if let Some(idx) = self.merged_rows.iter().position(|r| {
+        let rows = &self.rows;
+        if self.match_algorithm != MatchAlgorithm::Substring {
+            return rows.iter().find(|r| {
                 matches!(r.mode.as_str(), "pane" | "session" | "host" | "directory")
                     && self.query_matches_text(&r.command)
-            }) {
-                self.list_state.select(Some(idx));
-                return;
-            }
+            });
         }
-        // Fallback: row 0
-        // (workspace header in
-        // panes mode when no
-        // pane matched, the
-        // newest history row in
-        // history mode, etc.).
-        self.list_state.select(Some(0));
+
+        let case_sensitive = self.is_case_sensitive();
+        if let Some(exact) = rows.iter().find(|r| {
+            matches!(r.mode.as_str(), "workspace" | "session" | "host")
+                && !is_pane_group(r)
+                && if case_sensitive { r.command == query } else { r.command.eq_ignore_ascii_case(query) }
+        }) {
+            return Some(exact);
+        }
+
+        // A scope alone selects its heading; with content, select the
+        // first matching child in a scoped group (e.g. `*note claude`).
+        let groups = panes::compute_groups(rows);
+        let (tokens, scoped) = panes::classify_pattern_tokens(query, case_sensitive, &groups);
+        let matches = |r: &&HistoryRow| {
+            r.mode != "workspace" && panes::row_matches_content_tokens(r, &tokens, case_sensitive)
+        };
+        if let Some(indices) = scoped {
+            for (i, group) in groups.iter().enumerate() {
+                if !indices.contains(&i) {
+                    continue;
+                }
+                if tokens.is_empty() {
+                    return Some(&rows[group.start]);
+                }
+                if let Some(row) = rows[group.start..group.end].iter().find(matches) {
+                    return Some(row);
+                }
+            }
+        } else if let Some(row) = rows.iter().find(matches) {
+            return Some(row);
+        }
+        None
     }
 
     /// Compute the merged view: primary list + labeled rows
@@ -6382,12 +6314,9 @@ impl App {
         // and collapses to a single
         // entry) but NOT for panes mode.
         // The Frequency sort is also
-        // not meaningful here — we keep
-        // the snapshot's natural
-        // (workspace-grouped, last-pane-bubbled)
-        // order.
+        // not meaningful here. Preserve the snapshot's priorities.
         if self.is_panes_query() {
-            return self.rows.clone();
+            return crate::tui::mode::panes::bottom_up_rows(&self.rows);
         }
         // Segments mode (`:`) rows come from `note_search`'s
         // `segments` table, not command history — "labeled"
@@ -7141,28 +7070,8 @@ impl App {
         if merged_len == 0 {
             return;
         }
-        // For the history list the data
-        // is stored newest-first and
-        // rendered bottom-to-top with
-        // bottom-alignment. Pressing Up
-        // (a positive delta) moves to a
-        // higher index = older timestamp
-        // = a row that renders ABOVE the
-        // cursor — so up visually moves
-        // up. For panes mode the list is
-        // rendered top-to-bottom with
-        // top-alignment (data index 0 =
-        // top of the list) — the
-        // history convention's "up =
-        // index +1" makes the cursor go
-        // DOWN visually. Flip the sign
-        // for panes mode so the cursor's
-        // up/down matches the displayed
-        // order. PageUp / PageDown are
-        // the same — they pass a larger
-        // delta but the visual direction
-        // contract is the same.
-        let delta = if self.is_panes_query() { -delta } else { delta };
+        // Every prefix renders data index zero at the bottom. Up and
+        // PageUp therefore move toward larger indices.
         let cur = self.list_state.selected().unwrap_or(0) as isize;
         let next = (cur + delta).clamp(0, merged_len as isize - 1) as usize;
         self.list_state.select(Some(next));
@@ -8609,7 +8518,7 @@ impl App {
                     r.mode.as_str(),
                     "pane" | "workspace" | "session" | "process"
                 );
-                let text = if is_preview_only && !r.preview.is_empty() {
+                let text = if is_preview_only {
                     r.preview.clone()
                 } else {
                     r.output.clone()
@@ -14513,21 +14422,20 @@ fn panes_number_jump(app: &App, key: &KeyEvent) -> Option<Option<usize>> {
     Some(panes_jump_targets(app.merged_rows(), first, end).get(k).copied())
 }
 
-/// The rows that get a number key in `*` mode: the first ten rows of
-/// the visible window `first..end`, skipping the `Sessions` group
-/// heading (it has nothing to switch to). Position `k` in the result
+/// The rows that get a number key in `*` mode: the first ten destinations
+/// in the visible window `first..end`, skipping collapsible headings.
+/// Position `k` in the result
 /// is digit `k + 1` (`0` for the tenth).
 pub(crate) fn panes_jump_targets(rows: &[HistoryRow], first: usize, end: usize) -> Vec<usize> {
     (first..end.min(rows.len()))
-        .filter(|&i| !is_sessions_heading(&rows[i]))
+        .filter(|&i| !is_pane_group(&rows[i]))
         .take(10)
         .collect()
 }
 
-/// The `Sessions` group heading above the live tmux sessions / herdr
-/// workspaces (see `insert_sessions_group_header`).
-fn is_sessions_heading(row: &HistoryRow) -> bool {
-    row.mode == "workspace" && row.source == "workspace-group"
+/// Section headings toggle visibility. A live workspace switches sessions.
+fn is_pane_group(row: &HistoryRow) -> bool {
+    row.mode == "workspace" && row.source != "workspace"
 }
 
 /// Execute a single `Action`. Returns `true` when the action

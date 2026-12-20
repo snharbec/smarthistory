@@ -1,10 +1,7 @@
 //! `*` (session panes) prefix mode.
 //!
-//! Lists every pane in the *current* multiplexer context
-//! (tmux session or herdr workspace), excluding the pane
-//! the TUI is running in (read from `$TMUX_PANE`).
-//! Selecting a row stages a `select-pane` / `switch-client`
-//! command (or the herdr equivalent) and exits the TUI.
+//! The overview lists running sessions and launch destinations. Searching
+//! or choosing the live panes filter reveals the individual panes.
 use crate::tui::state::{HistoryRow, MatchAlgorithm, PanesFilter};
 use crate::tui::mode::CheckReport;
 use crate::tui::App;
@@ -146,7 +143,7 @@ pub(crate) fn check(app: &App) -> CheckReport {
 /// `Directories` section, or the configured `hosts` section) plus
 /// its children, identified by index range within whatever row
 /// slice `compute_groups` was called on (`section_rows` in
-/// `fetch`, `merged_rows` in `App::select_initial_row`).
+/// `fetch`, `rows` in `App::initial_pane_row`).
 pub(crate) struct PaneGroup {
     pub start: usize,
     pub end: usize,
@@ -183,6 +180,23 @@ pub(crate) fn compute_groups(rows: &[HistoryRow]) -> Vec<PaneGroup> {
         }
     }
     groups
+}
+
+/// The shared list draws index zero at the bottom. Keep destinations in
+/// priority order, but emit each parent after its children so headings
+/// still read above the rows they describe. Search uses the original tree.
+pub(in crate::tui) fn bottom_up_rows(rows: &[HistoryRow]) -> Vec<HistoryRow> {
+    let mut out = Vec::with_capacity(rows.len());
+    for section in rows.chunk_by(|_, next| !crate::tui::is_pane_group(next)) {
+        let (heading, entries) = section.split_at(usize::from(crate::tui::is_pane_group(&section[0])));
+        for group in entries.chunk_by(|_, next| next.mode != "workspace") {
+            let (session, children) = group.split_at(usize::from(group[0].mode == "workspace"));
+            out.extend_from_slice(children);
+            out.extend_from_slice(session);
+        }
+        out.extend_from_slice(heading);
+    }
+    out
 }
 
 /// A group-scoping token must be at least this many characters —
@@ -239,7 +253,7 @@ pub(crate) fn classify_pattern_tokens(
 
 /// Substring-mode content match: every token in `content_tokens`
 /// must appear (case already normalized by the caller) in the
-/// row's command, comment, or output. An empty `content_tokens`
+/// row's command, comment, output, or saved destination. An empty `content_tokens`
 /// matches every row (vacuous AND) — this is what makes a
 /// group-scope-only query (e.g. just `"dir"`) show the WHOLE
 /// scoped group rather than narrowing further. Shared by
@@ -251,17 +265,24 @@ pub(crate) fn row_matches_content_tokens(
     content_tokens: &[String],
     case_sensitive: bool,
 ) -> bool {
+    let fields = [&row.command, &row.comment, searchable_output(row), saved_destination(row)];
     if case_sensitive {
-        content_tokens.iter().all(|tok| {
-            row.command.contains(tok) || row.comment.contains(tok) || row.output.contains(tok)
-        })
+        content_tokens.iter().all(|tok| fields.iter().any(|text| text.contains(tok)))
     } else {
-        let cmd_lc = row.command.to_lowercase();
-        let dir_lc = row.comment.to_lowercase();
-        let tab_lc = row.output.to_lowercase();
-        content_tokens
-            .iter()
-            .all(|tok| cmd_lc.contains(tok) || dir_lc.contains(tok) || tab_lc.contains(tok))
+        let lower = fields.map(str::to_lowercase);
+        content_tokens.iter().all(|tok| lower.iter().any(|text| text.contains(tok)))
+    }
+}
+
+/// A session row's `output` is the id of its preview pane, not text.
+fn searchable_output(row: &HistoryRow) -> &str {
+    if row.mode == "workspace" { "" } else { &row.output }
+}
+
+fn saved_destination(row: &HistoryRow) -> &str {
+    match row.mode.as_str() {
+        "session" | "host" => &row.directory,
+        _ => "",
     }
 }
 
@@ -373,27 +394,25 @@ pub(crate) fn fetch(app: &mut App) -> Result<Vec<HistoryRow>> {
     if crate::tui::in_shortcut_list(app) {
         return Ok(shortcut_rows(app));
     }
-    ensure_directory_sections(app);
-    let mut composed: Vec<HistoryRow> = app.session_panes.clone();
-    configured_sections_into(&mut composed, app);
-    if let Some(rows) = &app.panes_directory_rows {
-        composed.extend(rows.iter().cloned());
+    if app.panes_filter.is_default() {
+        ensure_directory_sections(app);
     }
-    let section_rows: Vec<HistoryRow> = if app.panes_filter.is_default() {
-        composed
-    } else {
-        composed
-            .iter()
-            .filter(|r| match app.panes_filter {
-                PanesFilter::All => true,
-                PanesFilter::Windows => r.source == "pane" || r.source == "workspace",
-                PanesFilter::Hosts => r.source == "hosts",
-                PanesFilter::Sessions => r.source == "sessions",
-            })
-            .cloned()
-            .collect()
-    };
     let filter = app.panes_pattern().trim();
+    // Keep the full snapshot for search and F7, but don't clone every pane
+    // into the overview: each workspace already has its own focus target.
+    let mut section_rows: Vec<HistoryRow> = app.session_panes.iter()
+        .filter(|row| match app.panes_filter {
+            PanesFilter::All => !filter.is_empty() || row.mode != "pane",
+            PanesFilter::Windows => matches!(row.source.as_str(), "workspace" | "pane"),
+            PanesFilter::Sessions => row.source == "sessions",
+            PanesFilter::Hosts => row.source == "hosts",
+        })
+        .cloned()
+        .collect();
+    configured_sections_into(&mut section_rows, app);
+    if app.panes_filter.is_default() && let Some(rows) = &app.panes_directory_rows {
+        section_rows.extend(rows.iter().cloned());
+    }
     let case_sensitive = app.is_case_sensitive();
     // Every whitespace-separated word in the query is a content
     // token that must appear (AND) as a substring of a matching
@@ -417,10 +436,7 @@ pub(crate) fn fetch(app: &mut App) -> Result<Vec<HistoryRow>> {
         .map(|t| if case_sensitive { t.to_string() } else { t.to_lowercase() })
         .collect();
     if tokens.is_empty() {
-        return Ok(apply_collapsed_groups(
-            insert_sessions_group_header(limit_zoxide_rows(section_rows)),
-            &app.collapsed_pane_groups,
-        ));
+        return Ok(finish_rows(app, section_rows));
     }
     let groups = compute_groups(&section_rows);
     // Lower-cased once per token for the heading-match check below,
@@ -457,7 +473,8 @@ pub(crate) fn fetch(app: &mut App) -> Result<Vec<HistoryRow>> {
         if app.match_algorithm != MatchAlgorithm::Substring {
             return app.query_matches_text(&r.command)
                 || app.query_matches_text(&r.comment)
-                || (!r.output.is_empty() && app.query_matches_text(&r.output));
+                || (!searchable_output(r).is_empty() && app.query_matches_text(searchable_output(r)))
+                || (!saved_destination(r).is_empty() && app.query_matches_text(saved_destination(r)));
         }
         row_matches_content_tokens(r, toks, case_sensitive)
     };
@@ -521,10 +538,20 @@ pub(crate) fn fetch(app: &mut App) -> Result<Vec<HistoryRow>> {
             idx += 1;
         }
     }
-    Ok(apply_collapsed_groups(
-        insert_sessions_group_header(limit_zoxide_rows(out)),
+    Ok(finish_rows(app, out))
+}
+
+fn finish_rows(app: &App, rows: Vec<HistoryRow>) -> Vec<HistoryRow> {
+    let mut rows = apply_collapsed_groups(
+        insert_sessions_group_header(limit_zoxide_rows(rows)),
         &app.collapsed_pane_groups,
-    ))
+    );
+    // Directory rows have no session id of their own. Resolve the same
+    // focus target as Enter once per result, not on every render tick.
+    for row in rows.iter_mut().filter(|r| r.mode == "directory") {
+        row.session_id = app.directory_tmux_pane_id(&row.directory).unwrap_or_default();
+    }
+    rows
 }
 
 /// At most this many zoxide rows are shown in the panes view's
@@ -734,12 +761,7 @@ fn apply_collapsed_groups(
     let mut idx = 0;
     while idx < rows.len() {
         let row = rows[idx].clone();
-        let is_group_header = row.mode == "workspace"
-            && matches!(
-                row.source.as_str(),
-                "workspace-group" | "sessions" | "hosts" | "zoxide" | "worktree"
-            );
-        let is_collapsed = is_group_header && collapsed.contains(&row.command);
+        let is_collapsed = crate::tui::is_pane_group(&row) && collapsed.contains(&row.command);
         idx += 1;
         out.push(row.clone());
         if !is_collapsed {
@@ -826,7 +848,7 @@ fn apply_collapsed_groups(
 /// the snapshot itself was
 /// rebuilt.
 fn configured_sections_into(out: &mut Vec<HistoryRow>, app: &App) {
-    if !app.sessions.is_empty() {
+    if matches!(app.panes_filter, PanesFilter::All | PanesFilter::Sessions) && !app.sessions.is_empty() {
         out.push(HistoryRow {
             id: -20_000,
             // Displayed group label. Renamed from "sessions" to
@@ -872,7 +894,7 @@ fn configured_sections_into(out: &mut Vec<HistoryRow>, app: &App) {
         // never-visited `0`s at the end) keep config order.
         out[first_session..].sort_by_key(|r| std::cmp::Reverse(r.timestamp));
     }
-    if !app.hosts.is_empty() {
+    if matches!(app.panes_filter, PanesFilter::All | PanesFilter::Hosts) && !app.hosts.is_empty() {
         out.push(HistoryRow {
             id: -25_000,
             command: "hosts".to_string(),
@@ -1020,6 +1042,13 @@ fn last_ssh_connection_timestamp(app: &App, ssh_command: &str) -> i64 {
         if !app.session_panes.is_empty() {
             return;
         }
+        // Rex can enumerate sessions from an ordinary shell too. REX_BLOCK
+        // only identifies the caller to exclude; it isn't a prerequisite.
+        if app.multiplexer.kind() == Some(crate::multiplexer::MultiplexerKind::Rex) {
+            let current = std::env::var("REX_BLOCK").unwrap_or_default();
+            refresh_session_panes_impl(app, &current);
+            return;
+        }
         // The pane id the TUI is
         // running in. tmux sets
         // `$TMUX_PANE` for every
@@ -1083,12 +1112,6 @@ fn last_ssh_connection_timestamp(app: &App, ssh_command: &str) -> i64 {
             .filter(|s| !s.is_empty())
             .or_else(|| {
                 std::env::var("HERDR_PANE_ID")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-            })
-            .or_else(|| {
-                // Rex sets `$REX_BLOCK` in every terminal it opens.
-                std::env::var("REX_BLOCK")
                     .ok()
                     .filter(|s| !s.is_empty())
             })
@@ -1199,10 +1222,6 @@ fn last_ssh_connection_timestamp(app: &App, ssh_command: &str) -> i64 {
         // `wB:p1`) is excluded — the
         // user never sees a "switch to
         // myself" row.
-        let now_epoch = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
         let backend_rows = crate::tui::mode::panes::backend_pane_rows(app, current_pane);
 
         // First pass: build a
@@ -1288,49 +1307,19 @@ fn last_ssh_connection_timestamp(app: &App, ssh_command: &str) -> i64 {
                 }
                 continue;
             }
-            let path_raw = pr.path.clone();
-            if path_raw.is_empty() {
-                if std::env::var("SMARTHISTORY_DEBUG_TMUX").is_ok() {
-                    eprintln!("[debug]   DROPPED: path_raw empty");
+            // A remote cwd may be unavailable, or refer to a completely
+            // different filesystem. Focus uses the qualified id, not a path.
+            let (full_path, short_dir) = if crate::multiplexer::rex::split_target(&pr.pane_id).0.is_some() {
+                (pr.path.clone(), pr.path.clone())
+            } else {
+                let abs = crate::util::expand_home_to_absolute(&pr.path, &app.home_list);
+                if !abs.starts_with('/') {
+                    continue;
                 }
-                continue;
-            }
-            // herdr sometimes reports shell-shortened `~/x` paths.
-            // We expand them to absolute form here. NOTE: this uses
-            // `expand_home_to_absolute`, NOT `expand_home` —
-            // `expand_home` is misnamed and actually calls
-            // `shorten_home_path` (which goes the OTHER direction,
-            // absolute → `~/x`). The previous code used `expand_home`
-            // and silently shortened paths like
-            // `/Users/har/smarthistory/smarthistory` to
-            // `~/smarthistory/smarthistory`, which then failed the
-            // `starts_with('/')` check below and got dropped.
-            // That was the user's bug: only some workspaces' panes
-            // showed up in the `*` mode list because the others'
-            // cwds got shortened (and dropped) here.
-            let abs_path =
-                crate::util::expand_home_to_absolute(&path_raw, &app.home_list).into_owned();
-            if !abs_path.starts_with('/') {
-                if std::env::var("SMARTHISTORY_DEBUG_TMUX").is_ok() {
-                    eprintln!(
-                        "[debug]   DROPPED: abs_path={:?} doesn't start with '/'",
-                        abs_path
-                    );
-                }
-                continue;
-            }
-            let full_path = crate::util::canonicalize_directory(&abs_path);
-            if full_path.is_empty() {
-                if std::env::var("SMARTHISTORY_DEBUG_TMUX").is_ok() {
-                    eprintln!(
-                        "[debug]   DROPPED: canonicalize_directory({:?}) returned empty",
-                        abs_path
-                    );
-                }
-                continue;
-            }
-            let short_dir =
-                crate::util::shorten_home_path(&full_path, &app.home_list).into_owned();
+                let full = crate::util::canonicalize_directory(&abs);
+                let short = crate::util::shorten_home_path(&full, &app.home_list).into_owned();
+                (full, short)
+            };
             let id = next_id;
             next_id -= 1;
             let label = pr.session_label.clone();
@@ -1633,27 +1622,14 @@ fn last_ssh_connection_timestamp(app: &App, ssh_command: &str) -> i64 {
             // count + agent summary
             // goes in `comment` as
             // a secondary hint.
-            let agent_count = entries
-                .iter()
-                .filter(|(pr, _, _, _, _)| !pr.current_command.is_empty())
-                .count();
             let waiting_count = entries
                 .iter()
                 .filter(|(pr, _, _, _, _)| pr.agent_waiting)
                 .count();
             let summary = format!(
-                "{} pane{}{}{}",
+                "{} pane{}{}",
                 entries.len(),
                 if entries.len() == 1 { "" } else { "s" },
-                if agent_count > 0 {
-                    format!(
-                        ", {} agent{}",
-                        agent_count,
-                        if agent_count == 1 { "" } else { "s" }
-                    )
-                } else {
-                    String::new()
-                },
                 if waiting_count > 0 {
                     format!(", {waiting_count} waiting")
                 } else {
@@ -1667,30 +1643,24 @@ fn last_ssh_connection_timestamp(app: &App, ssh_command: &str) -> i64 {
                     .first()
                     .map(|(_, _, full, _, _)| full.clone())
                     .unwrap_or_default(),
-                // The workspace ID (`wB`, `wE`,
-                // etc.) — used as the focus
-                // target by `select_for_run`'s
-                // workspace-row branch
-                // (`app.multiplexer.focus_session(session_id)`).
-                // The DISPLAY text the
-                // user sees (e.g. "smarthistory",
-                // "dir: Downloads") is in
-                // `command` and is the backend's
-                // `session_label` (resolved from
-                // `herdr workspace list`'s `label`
-                // field). Keep these separate:
-                // `session_id` is what herdr's
-                // `workspace focus` accepts,
-                // `command` is what the user
-                // recognizes.
-                session_id: entries
-                    .first()
-                    .map(|(pr, _, _, _, _)| pr.window_id.clone())
-                    .unwrap_or_default(),
+                // tmux's window id targets a particular tab, not the
+                // session's active tab. Rex and herdr supply session ids.
+                session_id: if app.multiplexer.name() == "tmux" {
+                    label.clone()
+                } else {
+                    entries[0].0.window_id.clone()
+                },
                 exit_code: 0,
-                timestamp: now_epoch,
                 comment: summary,
-                output: String::new(),
+                // The pane to preview, see `preview_pane_id`. Same
+                // session as the row's target: two can share a label.
+                output: entries
+                    .iter()
+                    .map(|(pr, ..)| pr)
+                    .find(|pr| pr.active && pr.window_id == entries[0].0.window_id)
+                    .unwrap_or(&entries[0].0)
+                    .pane_id
+                    .clone(),
                 mode: "workspace".to_string(),
                 source: "workspace".to_string(),
                 agent_waiting: waiting_count > 0,
@@ -1718,7 +1688,6 @@ fn last_ssh_connection_timestamp(app: &App, ssh_command: &str) -> i64 {
                     directory: full_path,
                     session_id: pr.pane_id.clone(),
                     exit_code: 0,
-                    timestamp: now_epoch,
                     comment: short_dir,
                     output: pr.tab_id.clone(),
                     mode: "pane".to_string(),
@@ -1873,9 +1842,9 @@ fn last_ssh_connection_timestamp(app: &App, ssh_command: &str) -> i64 {
 ///   timeout), the row is left with an empty preview so
 ///   the renderer shows the standard "no preview
 ///   available" placeholder.
-/// - `mode == "workspace"`: workspaces are group headers
-///   with no pane content of their own; preview stays
-///   empty.
+/// - `mode == "workspace"`: a running session previews the
+///   pane you land on when you switch to it, the same way.
+///   Section headings have no content; preview stays empty.
 /// - `mode == "session"`: configured sessions are
 ///   external commands (not live panes); preview stays
 ///   empty.
@@ -1896,20 +1865,11 @@ pub(crate) fn ensure_selected_context(app: &mut App) {
         return;
     };
 
-    // Read the row's kind and pane id up front so the
-    // immutable borrow is released before the
-    // `&mut app.multiplexer.read_pane` and the
-    // `&mut app.merged_rows` borrow.
-    let (kind, pane_id) = match app.merged_rows.get(idx) {
-        Some(r) if r.mode == "pane" => ("pane", r.session_id.clone()),
-        Some(r) if r.mode == "workspace" => ("workspace", String::new()),
-        Some(r) if r.mode == "session" => ("session", String::new()),
-        _ => return, // host rows or other modes
-    };
-
-    if kind != "pane" || pane_id.is_empty() {
+    // Copied so the borrow of `app` ends before the updates below.
+    let Some(pane_id) = app.merged_rows.get(idx).and_then(preview_pane_id).map(str::to_string)
+    else {
         return;
-    }
+    };
 
     // Read the current preview state so we can
     // short-circuit. We re-read on every selection even
@@ -1968,8 +1928,19 @@ pub(crate) fn ensure_selected_context(app: &mut App) {
     }
 }
 
-/// Put `text` (a pane's last lines) as the preview on every `*` row of
-/// pane `pane_id`.
+/// The pane whose output previews `row`: the pane itself, or a running
+/// session's active pane. `None` for rows with no live pane.
+pub(crate) fn preview_pane_id(row: &HistoryRow) -> Option<&str> {
+    match row.mode.as_str() {
+        "pane" => Some(row.session_id.as_str()),
+        "workspace" if row.source == "workspace" => Some(row.output.as_str()),
+        _ => None,
+    }
+    .filter(|id| !id.is_empty())
+}
+
+/// Put `text` (a pane's last lines) as the preview on every `*` row
+/// that shows pane `pane_id`.
 ///
 /// For panes mode, `build_merged_rows` is a straight clone of
 /// `self.rows`, so the preview goes into BOTH lists: a later rebuild
@@ -1985,7 +1956,7 @@ pub(crate) fn apply_pane_preview(app: &mut App, pane_id: &str, text: &str) {
         .collect::<Vec<_>>()
         .join("\n");
     for row in app.rows.iter_mut().chain(app.merged_rows.iter_mut()) {
-        if row.mode == "pane" && row.session_id == pane_id && row.preview != preview {
+        if preview_pane_id(row) == Some(pane_id) && row.preview != preview {
             row.preview = preview.clone();
         }
     }
@@ -2022,19 +1993,13 @@ impl App {
             );
             return;
         }
-        if self.panes_filter == target {
-            // Same key pressed again — reset.
-            self.panes_filter = PanesFilter::All;
-            self.set_status_message("panes filter: all".to_string());
+        // The mode strip shows the filter. Keep the footer available for
+        // the selected destination's action and the key to return to All.
+        self.panes_filter = if self.panes_filter == target {
+            PanesFilter::All
         } else {
-            self.panes_filter = target;
-            self.set_status_message(format!("panes filter: {}", target.label().to_lowercase(),));
-        }
-        // Reset the selection to the
-        // first row so the cursor
-        // doesn't land on a row
-        // that's now filtered out.
-        self.list_state.select(Some(0));
+            target
+        };
         self.refresh();
     }
 
@@ -2046,55 +2011,52 @@ impl App {
     /// <label>` sub-heading is NOT collapsible and keeps staging
     /// its focus command as before). `label` is the header's own
     /// `row.command` text (`"Sessions"` / `"Directories"` /
-    /// `"hosts"`). Re-selects row 0 and refreshes so the collapse
-    /// takes effect immediately and the cursor never lands on a
-    /// row that just got hidden.
+    /// `"hosts"`). Keep the cursor on the heading so Enter toggles it back.
     pub(crate) fn toggle_pane_group_collapsed(&mut self, label: &str) {
         if !self.collapsed_pane_groups.remove(label) {
             self.collapsed_pane_groups.insert(label.to_string());
         }
-        self.list_state.select(Some(0));
         self.refresh();
+        if let Some(idx) = self.merged_rows.iter().position(|row| {
+            crate::tui::is_pane_group(row) && row.command == label
+        }) {
+            self.list_state.select(Some(idx));
+        }
     }
 }
 
 /// The multiplexer pane rows for the `*` view, for `current_pane`.
 ///
-/// In order of preference:
-/// 1. a live result waiting from `App::process_live_panes` (it
-///    differed from the cached rows shown so far);
-/// 2. the shell server monitor's cached snapshot
-///    (`crate::mux_state`), when it is fresh — shown immediately,
-///    with a live fetch started in the background to correct it;
-/// 3. a blocking live fetch (no server, monitor off, stale cache, or a
-///    test double backend).
+/// Seed once from the monitor or a local probe. The event loop merges
+/// background replies into that snapshot, including late Rex hosts.
 pub(crate) fn backend_pane_rows(
     app: &mut App,
     current_pane: &str,
 ) -> Vec<crate::multiplexer::CurrentPaneInfo> {
-    use crate::multiplexer::panes_for_caller;
+    use crate::multiplexer::{MultiplexerKind, PaneUpdate, panes_for_caller};
     let Some(kind) = app.multiplexer.kind() else {
         return app.multiplexer.snapshot_current_panes(current_pane);
     };
-    if let Some(rows) = app.pending_live_panes.take() {
-        app.panes_from_cache = Some(rows.clone());
-        return panes_for_caller(kind, rows, current_pane);
+    if let Some(snapshot) = &app.pane_snapshot {
+        return panes_for_caller(kind, snapshot.clone(), current_pane);
     }
-    let Some(cache) = crate::mux_state::read_fresh_panes(kind) else {
-        app.panes_from_cache = None;
-        app.cached_pane_cmdlines.clear();
+    let cache = crate::mux_state::read_fresh_panes(kind);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let rows = if kind == MultiplexerKind::Rex {
+        crate::multiplexer::rex::picker_panes(cache.map(|c| c.panes), tx)
+    } else if let Some(cache) = cache {
+        app.cached_pane_cmdlines = cache.cmdlines;
+        std::thread::spawn(move || {
+            let rows = crate::multiplexer::backend_for(kind).snapshot_all_panes();
+            let _ = tx.send(PaneUpdate::Snapshot(rows));
+        });
+        cache.panes
+    } else {
         return app.multiplexer.snapshot_current_panes(current_pane);
     };
-    app.cached_pane_cmdlines = cache.cmdlines;
-    app.panes_from_cache = Some(cache.panes.clone());
-    if app.live_panes_request.is_none() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::multiplexer::backend_for(kind).snapshot_all_panes());
-        });
-        app.live_panes_request = Some(rx);
-    }
-    panes_for_caller(kind, cache.panes, current_pane)
+    app.live_panes_request = Some(rx);
+    app.pane_snapshot = Some(rows.clone());
+    panes_for_caller(kind, rows, current_pane)
 }
 
 /// The `*` view in shortcut mode (`*` + `panes.shortcutprefix`): one

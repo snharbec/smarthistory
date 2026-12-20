@@ -1150,6 +1150,7 @@
             current_command: String::new(),
             is_last: last,
             agent_waiting: false,
+            active: false,
         }
     }
 
@@ -1188,6 +1189,11 @@
         assert_eq!(ws.len(), 2);
         assert!(ws[1].focused && ws[1].id == "w2" && ws[1].label == "b");
     }
+
+#[test]
+fn failed_snapshot_command_does_not_report_an_empty_server() {
+    assert_eq!(super::run_bounded_without("sh", &["-c", "exit 1"], 5_000, &[]), None);
+}
 
 #[test]
 fn run_bounded_without_drops_the_named_variables() {

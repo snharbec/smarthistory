@@ -6,6 +6,12 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `*` view: a running session's row had no preview ("No output captured"). It
+  now previews the pane you land on when you switch to it. Pane and session
+  previews start at the newest lines instead of 50 lines back.
+- Rex: moving through the `*` view's previews made `smarthistory last-session`
+  jump to the last previewed session, because `rex capture` records a
+  focus-history entry. Previews now use reads that record nothing.
 - Rex: connecting to a configured host with no session open yet staged
   `tmux new-session …`. It now runs `smarthistory rex new LABEL ~ --send
   'ssh …' [--send EXEC]`: a new Rex session whose shell gets the `ssh` command
@@ -235,6 +241,11 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- `*` view: now a session picker. Each running session takes one row, and every
+  destination says **Switch** or **Create**. Press `F7` or search to see the
+  individual panes. The first destination is at the bottom, as in other modes.
+- Rex: the `*` view shows each host's sessions as soon as that host answers,
+  without moving the selection. Sessions are marked `[local]` or `[host]`.
 - `import` no longer moves a command back in time: when a command is already
   in the database, the newer of the two timestamps wins, and the exit code
   only changes with it. Importing the same file twice, or two files in either

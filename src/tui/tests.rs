@@ -3944,6 +3944,7 @@ fn session_row_in_panes_mode_focuses_existing_herdr_workspace() {
                     current_command: String::from("zsh"),
                     is_last: false,
                     agent_waiting: false,
+                    active: false,
                 }]
             }
             fn focus_command(&self, pane_id: &str) -> Option<String> {
@@ -4519,6 +4520,7 @@ fn host_row_in_panes_mode_focuses_existing_herdr_workspace() {
                     current_command: String::from("zsh"),
                     is_last: false,
                     agent_waiting: false,
+                    active: false,
                 }]
             }
             fn focus_command(&self, pane_id: &str) -> Option<String> {
@@ -19527,6 +19529,7 @@ fn panes_prefix_detected_and_pattern_sliced() {
 #[test]
 fn fetch_panes_returns_all_when_no_filter() {
     let mut app = panes_test_app(&[("%1", "@1", "/tmp", "zsh"), ("%2", "@2", "/tmp", "vim")]);
+    app.panes_filter = PanesFilter::Windows;
     app.query = String::from("*");
     let rows = crate::tui::mode::panes::fetch(&mut app).unwrap();
     assert_eq!(rows.len(), 2);
@@ -19695,7 +19698,7 @@ fn fetch_panes_inserts_sessions_group_header_when_live_workspace_present() {
     ];
     app.query = "*".to_string();
     let rows = crate::tui::mode::panes::fetch(&mut app).unwrap();
-    assert_eq!(rows.len(), 3, "Sessions header + workspace + pane");
+    assert_eq!(rows.len(), 2, "the overview shows each session only once");
     assert_eq!(rows[0].mode, "workspace");
     assert_eq!(rows[0].command, "Sessions");
     assert_eq!(rows[0].source, "workspace-group");
@@ -19706,7 +19709,14 @@ fn fetch_panes_inserts_sessions_group_header_when_live_workspace_present() {
     assert_eq!(rows[0].session_id, "");
     assert_eq!(rows[1].mode, "workspace");
     assert_eq!(rows[1].command, "Smarthistory");
-    assert_eq!(rows[2].mode, "pane");
+
+    app.toggle_panes_filter(PanesFilter::Windows);
+    assert_eq!(app.selected_row().unwrap().session_id, "%1");
+    app.toggle_panes_filter(PanesFilter::Windows);
+    assert_eq!(app.merged_rows().len(), 2);
+    assert_eq!(app.selected_row().unwrap().command, "Smarthistory");
+    app.select_for_run();
+    assert_eq!(app.selection.as_deref(), Some("tmux switch-client -t Smarthistory"));
 }
 
 /// No `Sessions` header when there's no live workspace — e.g. only
@@ -19794,6 +19804,7 @@ fn select_for_run_on_sessions_header_toggles_collapse() {
         },
     ];
     app.query = "*".to_string();
+    app.panes_filter = PanesFilter::Windows;
     app.refresh();
     assert!(
         !app.collapsed_pane_groups.contains("Sessions"),
@@ -19801,8 +19812,7 @@ fn select_for_run_on_sessions_header_toggles_collapse() {
     );
     assert_eq!(app.merged_rows().len(), 3, "Sessions + workspace + pane");
 
-    // Row 0 is the Sessions header.
-    app.list_state.select(Some(0));
+    app.list_state.select(app.merged_rows.iter().position(is_pane_group));
     app.select_for_run();
     assert!(
         app.collapsed_pane_groups.contains("Sessions"),
@@ -19815,14 +19825,15 @@ fn select_for_run_on_sessions_header_toggles_collapse() {
     );
     assert_eq!(app.merged_rows()[0].command, "Sessions");
 
-    // Enter again expands it back.
-    app.list_state.select(Some(0));
+    // Enter again expands it back without navigating to the header again.
+    assert_eq!(app.selected_row().unwrap().command, "Sessions");
     app.select_for_run();
     assert!(
         !app.collapsed_pane_groups.contains("Sessions"),
         "Enter again must expand it back"
     );
     assert_eq!(app.merged_rows().len(), 3, "children reappear");
+    assert_eq!(app.selected_row().unwrap().command, "Sessions");
 }
 
 /// Collapsing `Sessions` hides the WHOLE subtree — every live
@@ -20101,6 +20112,7 @@ fn fetch_panes_workspace_label_match_keeps_whole_group() {
 #[test]
 fn running_pane_gets_dominant_marker_idle_pane_does_not() {
     let mut app = panes_test_app(&[]);
+    app.panes_filter = PanesFilter::Windows;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -20194,6 +20206,7 @@ fn running_pane_gets_dominant_marker_idle_pane_does_not() {
 #[test]
 fn pane_name_renders_bold_regardless_of_agent() {
     let mut app = panes_test_app(&[]);
+    app.panes_filter = PanesFilter::Windows;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -20246,6 +20259,7 @@ fn pane_name_renders_bold_regardless_of_agent() {
 #[test]
 fn waiting_agent_pane_and_session_use_agent_waiting_color() {
     let mut app = panes_test_app(&[]);
+    app.panes_filter = PanesFilter::Windows;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -20278,6 +20292,9 @@ fn waiting_agent_pane_and_session_use_agent_waiting_color() {
     ];
     app.query = "*".to_string();
     app.refresh();
+    // The selection style overrides foreground colors. Select the section
+    // heading so the session and both panes show their normal colors.
+    app.list_state.select(app.merged_rows.iter().position(is_pane_group));
 
     let backend = ratatui::backend::TestBackend::new(100, 30);
     let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
@@ -20367,7 +20384,8 @@ fn live_workspaces_render_nested_under_sessions_heading() {
         .iter()
         .map(|c| c.symbol())
         .collect::<String>();
-    assert!(text.contains("Sessions"), "got: {text:?}");
+    assert!(text.contains("Running sessions"), "got: {text:?}");
+    assert!(text.contains("Switch  Smarthistory"), "got: {text:?}");
     assert!(text.contains("Smarthistory"), "got: {text:?}");
     assert!(text.contains("Home"), "got: {text:?}");
     // Individual live workspaces no longer render as `## ` sub-headings:
@@ -21237,6 +21255,7 @@ fn panes_last_pane_bubbled_to_index_zero() {
         app.session_panes.insert(0, row);
     }
     app.query = String::from("*");
+    app.panes_filter = PanesFilter::Windows;
     app.refresh();
     // The merged list must have %2 first.
     assert_eq!(app.merged_rows().len(), 3);
@@ -21262,6 +21281,7 @@ fn panes_last_pane_bubbled_to_index_zero() {
 #[test]
 fn select_for_run_in_panes_mode_stages_switch_client() {
     let mut app = panes_test_app(&[("%5", "@3", "/tmp", "vim")]);
+    app.panes_filter = PanesFilter::Windows;
     app.query = String::from("*");
     app.refresh();
     // Select the first (only) row.
@@ -21323,6 +21343,7 @@ fn select_for_run_in_panes_mode_stages_switch_client() {
 fn select_for_run_in_panes_mode_degrades_without_window_id() {
     // Empty window id ("@" stripped / old snapshot).
     let mut app = panes_test_app(&[("%5", "", "/tmp", "vim")]);
+    app.panes_filter = PanesFilter::Windows;
     app.query = String::from("*");
     app.refresh();
     // Select the first (only) row.
@@ -21367,6 +21388,7 @@ fn select_for_run_in_panes_mode_degrades_without_window_id() {
 fn select_for_run_in_panes_mode_dispatches_on_row_mode() {
     use crate::tui::state::HistoryRow;
     let mut app = directories_test_app(&[]);
+    app.panes_filter = PanesFilter::Windows;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -21447,29 +21469,8 @@ fn select_for_run_in_panes_mode_dispatches_on_row_mode() {
     ];
     app.query = String::from("*");
     app.refresh();
-    // Reset the list
-    // state: refresh
-    // may select
-    // the last row
-    // by default,
-    // but we want
-    // to explicitly
-    // select row 0
-    // (the wA
-    // workspace header)
-    // for this test.
-
-    // Row 0 is now the synthetic `Sessions` group header
-    // (`insert_sessions_group_header`); the wA/wB tree starts at
-    // row 1.
-    //
-    // 1.) Select row 1 —
-    // the wA workspace
-    // header. The staged
-    // command must be
-    // `tmux switch-client -t wA`
-    // (session focus).
-    app.list_state.select(Some(1));
+    // Select the session itself, then its first pane.
+    app.list_state.select(app.merged_rows.iter().position(|r| r.session_id == "wA"));
     app.select_for_run();
     assert_eq!(
         app.selection.as_deref(),
@@ -21477,19 +21478,8 @@ fn select_for_run_in_panes_mode_dispatches_on_row_mode() {
         "workspace header row must stage focus_session command"
     );
 
-    // 2.) Select row 2 —
-    // the wA:p1 pane row.
-    // The staged command
-    // must be
-    // `tmux select-pane -t wA:p1 && tmux switch-client -t wA:p1`
-    // (pane focus). The
-    // `@1` tab_id is
-    // ignored by the
-    // tmux backend but
-    // is still passed
-    // to `focus_pane`.
     app.selection = None;
-    app.list_state.select(Some(2));
+    app.list_state.select(app.merged_rows.iter().position(|r| r.session_id == "wA:p1"));
     app.select_for_run();
     assert_eq!(
         app.selection.as_deref(),
@@ -21617,6 +21607,7 @@ fn panes_mode_with_herdr_backend_returns_real_panes() {
     // query (none →
     // all rows).
     app.query = String::from("*");
+    app.panes_filter = PanesFilter::Windows;
     let rows = crate::tui::mode::panes::fetch(&mut app).expect("fetch_panes succeeds");
     // Both injected
     // rows must
@@ -21762,6 +21753,7 @@ fn panes_mode_with_herdr_backend_returns_real_panes() {
 fn panes_mode_does_not_dedup_pane_rows_with_same_command() {
     use crate::tui::state::HistoryRow;
     let mut app = directories_test_app(&[]);
+    app.panes_filter = PanesFilter::Windows;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -21959,63 +21951,12 @@ fn delete_directory_removes_all_entries_for_that_dir() {
     );
 }
 
-/// (the default for the
-/// history list), so a
-/// tree like:
-///   # wB header
-///     · wB:p1
-///     · wB:p2
-///   # wE header
-///     · wE:p1
-///     · wE:p2
-/// would be visually
-/// REVERSED — `wE:p2` at
-/// the top, `wB header`
-/// at the bottom — which
-/// made the tree layout
-/// incoherent (the
-/// indented pane rows
-/// appeared BEFORE their
-/// parent workspace
-/// header rather than
-/// AFTER it). The user
-/// saw `# wE   # 2 panes`
-/// at the BOTTOM of the
-/// visible list with
-/// stray pane rows
-/// above it, asking
-/// "what does this
-/// '2 panes' mean?".
-///
-/// The fix: panes mode
-/// is rendered
-/// **top-to-bottom**
-/// (skipping the `.rev()`
-/// the history list
-/// uses) and is
-/// **top-aligned**
-/// (skipping the
-/// bottom-align padding).
-/// This test pins the
-/// data-side contract:
-/// `merged_rows()` in
-/// panes mode returns the
-/// rows in pass-2 emission
-/// order (workspace header
-/// first, then its panes,
-/// then the next
-/// workspace header, etc.)
-/// — NOT reversed in any
-/// way. The renderer's
-/// top-to-bottom +
-/// top-align layout
-/// depends on the data
-/// already being in
-/// display order.
+/// Bottom-first navigation must not detach panes from their parents.
 #[test]
-fn panes_mode_merged_rows_preserve_tree_order_top_down() {
+fn panes_mode_keeps_headings_above_children_in_a_short_list() {
     use crate::tui::state::HistoryRow;
     let mut app = directories_test_app(&[]);
+    app.panes_filter = PanesFilter::Windows;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -22082,59 +22023,27 @@ fn panes_mode_merged_rows_preserve_tree_order_top_down() {
     app.refresh();
     let rows = app.merged_rows();
     assert_eq!(rows.len(), 5);
-    // The expected top-to-bottom order:
-    //   Sessions (synthetic group header)
-    //   wA header
-    //     · wA:p1 pane
-    //   wB header
-    //     · wB:p1 pane
-    // The pass-3 sort (Age) applied by the history-list
-    // sort path would REVERSE the order by timestamp —
-    // but for panes mode there's no sort, so the
-    // original (top-down tree) emission order survives.
-    assert_eq!(rows[0].command, "Sessions");
-    assert_eq!(rows[0].mode, "workspace");
-    assert_eq!(rows[1].session_id, "wA");
-    assert_eq!(rows[1].mode, "workspace");
-    assert_eq!(rows[2].session_id, "wA:p1");
-    assert_eq!(rows[2].mode, "pane");
-    assert_eq!(rows[3].session_id, "wB");
-    assert_eq!(rows[3].mode, "workspace");
-    assert_eq!(rows[4].session_id, "wB:p1");
-    assert_eq!(rows[4].mode, "pane");
+    draw_to_buffer(&mut app, 100, 30);
+    let y = app.list_area.y + app.list_row_map.len() as u16;
+    let x = app.list_area.x + 3;
+    let ids: Vec<_> = (0..5).map(|offset| {
+        let idx = app.list_row_at(x, y - offset).expect("row above prompt");
+        app.merged_rows()[idx].session_id.as_str()
+    }).collect();
+    assert_eq!(ids, ["wA:p1", "wA", "wB:p1", "wB", ""]);
+    assert_eq!(app.list_row_at(x, y - 5), None, "padding above the tree");
+    assert_eq!(app.selected_row().unwrap().session_id, "wA:p1");
+    app.handle_mouse_event(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: x,
+        row: y - 3,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.selected_row().unwrap().session_id, "wB");
 }
 
-/// Regression test for the
-/// user-reported bug:
-/// "I have to press down
-/// to go up and vice versa."
-/// The root cause was that
-/// `move_selection` and the
-/// Up/Down action bindings
-/// assumed bottom-up history-row
-/// rendering (Action::Up →
-/// delta=+1, because higher
-/// data index = older row =
-/// row rendered ABOVE in the
-/// reverse-sorted bottom-
-/// aligned history list). With
-/// the tree-style top-down
-/// panes-mode renderer the
-/// sign is backwards: Up
-/// should DECREASE the data
-/// index (move to the
-/// visually-higher row), and
-/// Down should INCREASE.
-/// The fix inverts the
-/// delta in `move_selection`
-/// when `is_panes_query()`.
-/// This test pins that the
-/// Up action moves the cursor
-/// to a LOWER data index in
-/// panes mode (and unchanged
-/// in history mode).
 #[test]
-fn panes_mode_up_action_decreases_data_index() {
+fn panes_mode_up_moves_to_the_session_above() {
     use crate::tui::state::HistoryRow;
     let mut app = directories_test_app(&[]);
     let now = std::time::SystemTime::now()
@@ -22187,65 +22096,16 @@ fn panes_mode_up_action_decreases_data_index() {
     ];
     app.query = String::from("*");
     app.refresh();
-    // Row order is now: Sessions (synthetic group header, 0), wA
-    // header (1), wA:p1 pane (2), wB header (3).
-    //
-    // Start: index 0 = the synthetic `Sessions` group header (the
-    // topmost row, since panes mode is top-aligned).
-    assert_eq!(app.list_state.selected(), Some(0));
-    // Press Down (the user
-    // expects the cursor to
-    // move visually DOWN —
-    // in panes mode the
-    // displayed order mirrors
-    // the data order, so DOWN
-    // = INCREASE the data
-    // index). Action::Down
-    // passes delta=-1; the
-    // `move_selection` fix
-    // inverts it to +1 in
-    // panes mode, so the
-    // index INCREASES (move
-    // DOWN visually).
-    app.move_selection(-1); // mirrors Action::Down
-    assert_eq!(
-        app.list_state.selected(),
-        Some(1),
-        "Down action must move the cursor DOWN in panes mode — \
-                 to a HIGHER data index (lower-on-screen, since panes \
-                 mode is top-aligned) — not the inverse; row 1 is the \
-                 wA workspace header"
-    );
-    // Press Up (user expects
-    // cursor to move UP).
-    // Action::Up passes
-    // delta=+1; in panes
-    // mode `move_selection`
-    // inverts it to -1, so
-    // the index DECREASES
-    // (move UP visually).
-    app.move_selection(1); // mirrors Action::Up
-    assert_eq!(
-        app.list_state.selected(),
-        Some(0),
-        "Up action must move the cursor UP in panes mode — \
-                 back to a LOWER data index (higher-on-screen) — \
-                 back to the Sessions header"
-    );
-    // Sanity: the rest of
-    // `selected()` stays in
-    // bounds. Up past the
-    // top clamps.
-    app.move_selection(100); // mirrors Action::Up past top
-    assert_eq!(app.list_state.selected(), Some(0));
-    // Down past the bottom
-    // clamps. NOTE this is
-    // delta=-100 (Down action)
-    // which gets inverted to
-    // +100; clamped to the
-    // last row (wB header, 3).
-    app.move_selection(-100); // mirrors Action::Down past bottom
-    assert_eq!(app.list_state.selected(), Some(3));
+    // Start on the first session, not the collapsible heading.
+    assert_eq!(app.selected_row().unwrap().command, "wA");
+    dispatch_action(&mut app, Action::Up);
+    assert_eq!(app.selected_row().unwrap().command, "wB");
+    dispatch_action(&mut app, Action::Down);
+    assert_eq!(app.selected_row().unwrap().command, "wA");
+    dispatch_action(&mut app, Action::PageUp);
+    assert_eq!(app.selected_row().unwrap().command, "Sessions");
+    dispatch_action(&mut app, Action::PageDown);
+    assert_eq!(app.selected_row().unwrap().command, "wA");
 }
 
 /// Panes mode is excluded
@@ -22259,6 +22119,7 @@ fn panes_mode_up_action_decreases_data_index() {
 fn panes_mode_excludes_labeled_history_rows() {
     let labeled_cmd = "tmux list-panes -s -F stuff";
     let mut app = directories_test_app(&[(labeled_cmd, "/tmp", 60)]);
+    app.panes_filter = PanesFilter::Windows;
     app.conn
         .execute(
             "CREATE TABLE command_comments (
@@ -29817,6 +29678,7 @@ fn panes_sort_test_app(
                         current_command: current_command.to_string(),
                         is_last: *is_last,
                         agent_waiting: false,
+                        active: false,
                     }
                 },
             )
@@ -30721,13 +30583,7 @@ fn panes_fetch_composes_sessions_and_hosts_with_snapshot() {
     // would silently stay empty and every assertion on its contents
     // would fail.
     crate::tui::mode::panes::refresh_session_panes_impl(&mut app, "DOES_NOT_EXIST");
-    // Single fetch →
-    // snapshot (2
-    // workspaces + 2
-    // panes = 4) +
-    // sessions header +
-    // 2 sessions + hosts
-    // header + 1 host = 8.
+    app.query = "*".to_string();
     let rows = crate::tui::mode::panes::fetch(&mut app).unwrap();
     let workspaces = rows.iter().filter(|r| r.mode == "workspace").count();
     let panes = rows.iter().filter(|r| r.mode == "pane").count();
@@ -30738,42 +30594,17 @@ fn panes_fetch_composes_sessions_and_hosts_with_snapshot() {
         "2 snapshot workspaces + the synthetic Sessions group header \
          + 1 sessions header + 1 hosts header"
     );
-    assert_eq!(
-        panes, 2,
-        "2 snapshot panes (no panes in the configured sections)"
-    );
+    assert_eq!(panes, 0, "individual panes are hidden in the overview");
     assert_eq!(sessions, 2, "2 configured sessions");
     assert_eq!(hosts, 1, "1 configured host");
-    assert_eq!(
-        rows.len(),
-        10,
-        "composed count must be 5 workspace rows (2 snapshot + synthetic Sessions group \
-         header + sessions header + hosts header) + 2 panes + 2 sessions + 1 host = 10"
-    );
-    // Now simulate
-    // the
-    // post-config-clear
-    // path: clear
-    // `session_panes`,
-    // re-run the
-    // impl, then
-    // re-fetch.
-    // Post-fix the
-    // composed count
-    // must STILL be
-    // 9 (the snapshot
-    // is rebuilt but
-    // the sessions+hosts
-    // are composed
-    // fresh from
-    // `app.sessions` /
-    // `app.hosts`).
+    assert_eq!(rows.len(), 8);
+    // Rebuilding the snapshot must not append duplicate sections.
     app.session_panes.clear();
     crate::tui::mode::panes::refresh_session_panes_impl(&mut app, "DOES_NOT_EXIST");
     let rows2 = crate::tui::mode::panes::fetch(&mut app).unwrap();
     assert_eq!(
         rows2.len(),
-        10,
+        rows.len(),
         "post-fix: clear+impl+fetch produces the same composed count; \
          the previous bug would have grown this (snapshot was duplicated on every re-run)"
     );
@@ -30783,8 +30614,8 @@ fn panes_fetch_composes_sessions_and_hosts_with_snapshot() {
     let rows3 = crate::tui::mode::panes::fetch(&mut app).unwrap();
     assert_eq!(
         rows3.len(),
-        10,
-        "post-fix: a third clear+impl+fetch cycle still produces 10 rows; \
+        rows.len(),
+        "post-fix: a third clear+impl+fetch cycle still produces the same rows; \
          the previous bug would have grown this further"
     );
 }
@@ -31363,23 +31194,7 @@ fn panes_select_initial_row_scope_only_query_falls_back_to_header() {
 }
 
 #[test]
-fn panes_select_initial_row_with_empty_query_selects_row_zero() {
-    // The user typed
-    // `*` alone
-    // (no query) to
-    // browse the
-    // tree. There's
-    // no search
-    // target; select
-    // row 0 (the
-    // first row of
-    // the tree, which
-    // is the
-    // current
-    // workspace
-    // header per the
-    // pin-to-second
-    // logic).
+fn panes_select_initial_row_with_empty_query_skips_heading() {
     let mut app = panes_select_test_app(
         vec![
             ("NoteSearch", "w34:p1", "/tmp/notes", "claude"),
@@ -31391,7 +31206,7 @@ fn panes_select_initial_row_with_empty_query_selects_row_zero() {
     app.merged_rows = app.rows.clone();
     app.select_initial_row();
     let selected = app.list_state.selected().expect("selected");
-    assert_eq!(selected, 0, "empty query must select row 0");
+    assert_eq!(app.merged_rows[selected].command, "NoteSearch");
 }
 
 #[test]
@@ -31464,15 +31279,7 @@ fn panes_select_initial_row_handles_empty_list() {
     );
 }
 
-/// Regression test: `render.rs`'s selection write-back used to flip
-/// `data_idx` (`real_count - 1 - real`) unconditionally, mirroring the
-/// bottom-up flip normal modes need for their newest-first display.
-/// Panes mode renders top-to-bottom (no flip on read), so an
-/// unguarded flip on write-back re-selected the opposite end of the
-/// list every draw — with the redraw loop firing on its own timer,
-/// this made the highlighted row appear to oscillate/"travel" from
-/// the top to the bottom of the pane list with no user input. Drawing
-/// panes mode repeatedly must leave the selection where it was.
+/// A redraw must not mirror the selection to the other end of the list.
 #[test]
 fn panes_mode_selection_survives_repeated_draws() {
     let mut app = panes_select_test_app(
@@ -36387,6 +36194,7 @@ fn create_jira_issue_dialog_cloned_field_is_still_tab_reachable() {
 
 fn two_pane_app(query: &str) -> App {
     let mut app = panes_test_app(&[("%5", "@1", "/tmp", "vim"), ("%6", "@1", "/var", "zsh")]);
+    app.panes_filter = PanesFilter::Windows;
     app.query = query.to_string();
     app.query_cursor = app.query.chars().count();
     app.refresh();
@@ -36398,6 +36206,33 @@ fn expected_run_selection(idx: usize) -> Option<String> {
     app.list_state.select(Some(idx));
     app.select_for_run();
     app.selection
+}
+
+#[test]
+fn panes_scrolled_jump_activates_the_bottom_visible_session() {
+    let mut app = panes_test_app(&[]);
+    app.session_panes = (1..=40).map(|i| HistoryRow {
+        id: -i,
+        command: format!("work{i}"),
+        session_id: format!("work{i}"),
+        mode: "workspace".into(),
+        source: "workspace".into(),
+        ..Default::default()
+    }).collect();
+    app.query = "*".into();
+    app.refresh();
+    draw_to_buffer(&mut app, 90, 22);
+    assert_eq!(app.selected_row().unwrap().command, "work1");
+    dispatch_action(&mut app, Action::Home);
+    let buf = draw_to_buffer(&mut app, 90, 22);
+    let bottom = app.list_area.y + app.list_row_map.len() as u16;
+    let idx = app.list_row_at(app.list_area.x + 5, bottom).unwrap();
+    let target = app.merged_rows()[idx].command.clone();
+    assert_ne!(target, "work1");
+    let line: String = (0..buf.area.width).map(|x| buf[(x, bottom)].symbol()).collect();
+    assert!(line.trim_start().starts_with("1 ") && line.contains(&target), "{line}");
+    assert!(handle_key(&mut app, KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE)));
+    assert_eq!(app.selection, Some(format!("tmux switch-client -t {target}")));
 }
 
 #[test]
@@ -36449,17 +36284,19 @@ fn digits_outside_panes_mode_still_type() {
 }
 
 #[test]
-fn panes_jump_targets_skip_sessions_heading_and_cap_at_ten() {
+fn panes_jump_targets_skip_section_headings_and_cap_at_ten() {
     let row = |mode: &str, source: &str| HistoryRow {
         mode: mode.to_string(),
         source: source.to_string(),
         ..Default::default()
     };
     let mut rows = vec![row("workspace", "workspace-group"), row("workspace", "workspace")];
+    rows.extend([row("workspace", "sessions"), row("session", "sessions")]);
     rows.extend((0..12).map(|_| row("pane", "pane")));
     let targets = panes_jump_targets(&rows, 0, usize::MAX);
     assert_eq!(targets.len(), 10);
     assert_eq!(targets[0], 1, "`1` is the workspace header, not the Sessions heading");
+    assert_eq!(targets[1], 3, "`2` is the saved destination, not its heading");
     // A scrolled window counts from its own first row.
     assert_eq!(panes_jump_targets(&rows, 5, 8), vec![5, 6, 7]);
 }
@@ -36480,6 +36317,44 @@ fn shortcut_app(shortcuts: &[(&str, usize)]) -> App {
     app.query_cursor = 1;
     app.refresh();
     app
+}
+
+#[test]
+fn panes_saved_destinations_show_the_action_enter_will_take() {
+    let mut app = shortcut_app(&[]);
+    app.tmux_windows = vec![TmuxWindowInfo {
+        pane_id: "%7".to_string(),
+        workspace_label: "Home".to_string(),
+        path: "/tmp/dl".to_string(),
+        ..Default::default()
+    }];
+    app.toggle_panes_filter(PanesFilter::Sessions);
+    let text = buffer_text(&draw_to_buffer(&mut app, 80, 24));
+    assert!(text.contains("Switch  Home  /tmp/home"), "{text}");
+    assert!(text.contains("Create  Downloads  /tmp/dl"), "{text}");
+    assert_eq!(app.selected_row().unwrap().command, "Home");
+    app.select_for_run();
+    assert_eq!(app.selection.as_deref(), Some("tmux select-pane -t %7 && tmux switch-client -t %7"));
+
+    app.selection = None;
+    app.query = "*/tmp/dl".to_string();
+    app.refresh();
+    assert_eq!(app.selected_row().unwrap().command, "Downloads");
+    app.select_for_run();
+    let command = app.selection.unwrap();
+    assert!(command.contains("new-session") && command.contains("/tmp/dl"), "{command}");
+}
+
+#[test]
+fn panes_exact_saved_name_beats_unrelated_pane_path() {
+    let mut app = panes_select_test_app(vec![("Dev", "%1", "/tmp/db", "vim")], "*db");
+    app.sessions.push(HistoryRow {
+        command: "db".to_string(),
+        directory: "/tmp/database".to_string(),
+        ..Default::default()
+    });
+    app.refresh();
+    assert_eq!(app.selected_row().unwrap().command, "db");
 }
 
 fn type_str(app: &mut App, s: &str) -> bool {
@@ -37144,6 +37019,70 @@ fn empty_state_offers_mode_specific_creation_hints() {
     }
 }
 
+#[test]
+fn rex_picker_merges_late_hosts_without_moving_the_target() {
+    use crate::multiplexer::{CurrentPaneInfo, MultiplexerKind, PaneUpdate, backend_for};
+    let pane = |prefix: &str, label: &str, path: &str| CurrentPaneInfo {
+        pane_id: format!("{prefix}block:x"),
+        window_id: format!("{prefix}session:a"),
+        tab_id: format!("{prefix}window:w"),
+        session_label: label.into(),
+        path: path.into(),
+        current_command: "zsh".into(),
+        is_last: false,
+        agent_waiting: false,
+        active: false,
+    };
+    let mut app = panes_test_app(&[]);
+    app.multiplexer = backend_for(MultiplexerKind::Rex);
+    app.tmux_windows = vec![TmuxWindowInfo {
+        pane_id: "block:x".into(),
+        workspace_label: "Work".into(),
+        path: "/tmp".into(),
+        ..Default::default()
+    }];
+    app.pane_snapshot = Some(vec![pane("", "Work", "/tmp")]);
+    app.sessions.push(HistoryRow {
+        command: "Fresh".into(),
+        directory: "/tmp".into(),
+        ..Default::default()
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.live_panes_request = Some(rx);
+    app.query = "*".into();
+    app.refresh();
+    let saved = app.merged_rows.iter().position(|row| row.command == "Fresh").unwrap();
+    app.list_state.select(Some(saved));
+
+    // The local server answers before either remote. Even a remote block
+    // without process cwd is a valid session switch target.
+    for (host, label, path) in [
+        (None, "Local", "/tmp"),
+        (Some("studio"), "studio:Work", ""),
+        (Some("office"), "office:Work", "/srv/work"),
+    ] {
+        tx.send(PaneUpdate::RexHost {
+            host: host.map(str::to_string),
+            panes: vec![pane(&host.map(|h| format!("{h}/")).unwrap_or_default(), label, path)],
+        }).unwrap();
+        app.process_live_panes();
+        assert_eq!(app.selected_row().unwrap().command, "Fresh");
+    }
+    drop(tx);
+    app.process_live_panes();
+    assert!(!app.live_panes_loading());
+    let text = buffer_text(&draw_to_buffer(&mut app, 90, 24));
+    for label in ["[local] Local", "[studio] Work", "[office] Work"] {
+        assert!(text.contains(label), "{text}");
+    }
+
+    app.query = "*studio".into();
+    app.refresh();
+    assert_eq!(app.selected_row().unwrap().session_id, "studio/session:a");
+    app.select_for_run();
+    assert_eq!(app.selection.as_deref(), Some("smarthistory rex focus-session studio/session:a"));
+}
+
 /// A preview read that finished in the background lands on its pane's
 /// rows wherever the cursor is by now, clears the in-flight mark, and
 /// a failed read keeps the last good preview.
@@ -37171,6 +37110,60 @@ fn background_pane_preview_lands_on_its_rows() {
     tx.send(("lphar/block:a".to_string(), None)).unwrap();
     app.process_pane_previews();
     assert_eq!(app.merged_rows[0].preview, "$ make\nok", "failed read keeps the old preview");
+}
+
+/// The `*` overview shows one row per running session. Its preview is
+/// the pane the switch lands on, not just the first one listed, and it
+/// survives the refetch that live updates trigger.
+#[test]
+fn session_row_previews_its_active_pane() {
+    use crate::multiplexer::{CurrentPaneInfo, MultiplexerKind, backend_for};
+    let pane = |id: &str, active: bool| CurrentPaneInfo {
+        pane_id: format!("block:{id}"),
+        window_id: "session:a".into(),
+        tab_id: "window:w".into(),
+        session_label: "Work".into(),
+        path: "/tmp".into(),
+        current_command: "zsh".into(),
+        is_last: false,
+        agent_waiting: false,
+        active,
+    };
+    let mut app = panes_test_app(&[]);
+    app.multiplexer = backend_for(MultiplexerKind::Rex);
+    app.pane_snapshot = Some(vec![pane("x", false), pane("y", true)]);
+    app.query = "*".into();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.pane_preview_channel = Some((tx.clone(), rx));
+    // Marked in flight, so selecting the row doesn't run a real `rex`.
+    app.pane_preview_inflight.insert("block:y".to_string());
+    app.refresh();
+    let session = app.merged_rows.iter().position(|r| r.command == "Work").unwrap();
+    app.list_state.select(Some(session));
+
+    app.show_output_view();
+    assert!(app.output_view.is_none(), "no pane id shown while the read is pending");
+
+    tx.send(("block:y".to_string(), Some("$ make\nall good".to_string()))).unwrap();
+    app.process_pane_previews();
+    assert_eq!(app.selected_row().unwrap().preview, "$ make\nall good");
+    let text = buffer_text(&draw_to_buffer(&mut app, 140, 40));
+    assert!(text.contains("all good"), "{text}");
+
+    app.refetch_panes_rows_keep_previews();
+    assert_eq!(app.selected_row().unwrap().preview, "$ make\nall good");
+
+    // Longer than the preview: the newest lines show, not the oldest.
+    let long: Vec<String> = (1..=50).map(|n| format!("out-{n:02}")).collect();
+    tx.send(("block:y".to_string(), Some(long.join("\n")))).unwrap();
+    app.process_pane_previews();
+    let text = buffer_text(&draw_to_buffer(&mut app, 140, 30));
+    assert!(text.contains("out-50") && !text.contains("out-01"), "{text}");
+
+    // The preview pane's id on the session row is not searchable text.
+    app.query = "*block:y".into();
+    app.refresh();
+    assert!(!app.merged_rows.iter().any(|r| r.command == "Work"), "matched a pane id");
 }
 
 /// A bare `smarthistory --prefix '*'` typed at the prompt has no

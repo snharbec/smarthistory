@@ -110,6 +110,54 @@ end
 return table.concat(rows, "\n")
 "#;
 
+/// How much of a block's output a preview reads, in bytes. Plenty for
+/// the last 50 lines without sending a long scrollback over ssh.
+const READ_TAIL_BYTES: usize = 32 * 1024;
+
+/// Prints the end of block `@BLOCK@`'s output (at most `@TAIL@` bytes
+/// or so), looking for it in every session.
+///
+/// Not `rex capture`: like `session.view` (see [`SNAPSHOT_LUA`]) it
+/// records a focus-history entry, so moving through the `*` view's
+/// previews made `smarthistory last-session` jump to whatever was
+/// previewed. `session.attach` and `block.method` record nothing.
+const READ_LUA: &str = r#"
+local tail = @TAIL@
+for _, s in ipairs((rex.call("session.list", {}) or {}).sessions or {}) do
+  local function ask(method, args)
+    local ok, reply = pcall(rex.call, "block.method",
+      {session_id = s.session_id, block_id = "@BLOCK@", method = method, args = args})
+    return ok and reply or nil
+  end
+  pcall(rex.call, "session.attach", {session_id = s.session_id})
+  local first = ask("format", {trim = true, max_bytes = tail})
+  if first then
+    if not first.id then return first.content or "" end
+    local last = ask("blob_read", {id = first.id, offset = math.max(0, (first.total or 0) - tail)})
+    return last and last.data or nil
+  end
+end
+return nil
+"#;
+
+/// [`READ_LUA`] for one block. `None` when `block_id` isn't a plain Rex
+/// id: it goes into a script, and a remote server supplied it.
+fn read_script(block_id: &str) -> Option<String> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_');
+    if block_id.is_empty() || !block_id.chars().all(plain) {
+        return None;
+    }
+    Some(READ_LUA.replace("@TAIL@", &READ_TAIL_BYTES.to_string()).replace("@BLOCK@", block_id))
+}
+
+/// The last `lines` lines of [`READ_LUA`]'s JSON-encoded reply, without
+/// the blank rows below the prompt. `None` when the block wasn't found.
+fn parse_read(stdout: &str, lines: usize) -> Option<String> {
+    let text = serde_json::from_str::<String>(stdout.trim()).ok()?;
+    let all: Vec<&str> = text.trim_end().lines().collect();
+    Some(all[all.len().saturating_sub(lines)..].join("\n"))
+}
+
 /// One terminal block, as [`SNAPSHOT_LUA`] reports it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub(crate) struct RexBlock {
@@ -228,7 +276,13 @@ fn snapshot_host(host: Option<&str>) -> Vec<RexBlock> {
 /// [`snapshot_host`] with an explicit timeout. `None` when the host
 /// didn't answer, so a caller can tell "no blocks" from "unreachable".
 fn fetch_host(host: Option<&str>, timeout_ms: u64) -> Option<Vec<RexBlock>> {
-    let mut blocks = parse_snapshot(&rex_run_within(host, &["do", "-e", SNAPSHOT_LUA], timeout_ms)?);
+    let output = rex_run_within(host, &["do", "-e", SNAPSHOT_LUA], timeout_ms)?;
+    let mut blocks = parse_snapshot(&output);
+    // An empty server returns the JSON string "". An invalid response
+    // must not erase the monitor's last good snapshot.
+    if blocks.is_empty() && output.trim() != "\"\"" {
+        return None;
+    }
     if let Some(h) = host {
         for b in &mut blocks {
             b.host = h.to_string();
@@ -518,17 +572,67 @@ pub(crate) fn pick_hosts(reply: &str, selection: &HostSelection, this_machine: &
 
 /// The remote hosts to include, from `rex.hosts` and `rex hosts --json`.
 fn remote_hosts() -> Vec<String> {
-    let selection = parse_host_selection(&crate::Config::load().rex_hosts());
-    if selection == HostSelection::Off {
+    selected_hosts(&parse_host_selection(&crate::Config::load().rex_hosts()))
+}
+
+fn selected_hosts(selection: &HostSelection) -> Vec<String> {
+    if *selection == HostSelection::Off {
         return Vec::new();
     }
-    rex_run(&["hosts", "--json"])
-        .map(|reply| pick_hosts(&reply, &selection, &crate::util::local_hostname()))
+    rex_run_within(None, &["hosts", "--json"], remote_timeout_ms())
+        .map(|reply| pick_hosts(&reply, selection, &crate::util::local_hostname()))
         .unwrap_or_default()
+}
+
+/// The monitor publishes local data before its SSH workers finish. Use
+/// what it has now and fetch only the missing hosts, once per picker.
+pub(crate) fn picker_panes(
+    cache: Option<Vec<CurrentPaneInfo>>,
+    tx: std::sync::mpsc::Sender<super::PaneUpdate>,
+) -> Vec<CurrentPaneInfo> {
+    let selection = parse_host_selection(&crate::Config::load().rex_hosts());
+    let refresh_local = cache.is_some();
+    let mut rows = cache.unwrap_or_else(|| snapshot_blocks().into_iter().map(block_to_pane).collect());
+    let mut covered = std::collections::HashSet::new();
+    rows.retain(|p| {
+        let Some(host) = split_target(&p.pane_id).0 else { return true };
+        let include = match &selection {
+            HostSelection::Off => false,
+            HostSelection::All => true,
+            HostSelection::Only(labels) => labels.iter().any(|label| label == host),
+        };
+        if include && !covered.contains(host) {
+            covered.insert(host.to_string());
+        }
+        include
+    });
+    let probe = move |host: Option<String>, timeout| {
+        if let Some(blocks) = fetch_host(host.as_deref(), timeout) {
+            let panes = blocks.into_iter().map(block_to_pane).collect();
+            let _ = tx.send(super::PaneUpdate::RexHost { host, panes });
+        }
+    };
+    if refresh_local {
+        let local = probe.clone();
+        std::thread::spawn(move || local(None, env_ms("REX_PROBE_TIMEOUT_MS", 2000)));
+    }
+    if selection != HostSelection::Off {
+        std::thread::spawn(move || {
+            for host in selected_hosts(&selection) {
+                if covered.contains(&host) {
+                    continue;
+                }
+                let remote = probe.clone();
+                std::thread::spawn(move || remote(Some(host), remote_timeout_ms()));
+            }
+        });
+    }
+    rows
 }
 
 fn block_to_pane(b: RexBlock) -> CurrentPaneInfo {
     let agent_waiting = b.agent_waiting();
+    let active = b.session_active_window && b.focused;
     // A remote session is shown as `host:label`, so it gets its own
     // group in the panes view even when a local session has the same
     // label.
@@ -550,6 +654,7 @@ fn block_to_pane(b: RexBlock) -> CurrentPaneInfo {
         current_command: b.command,
         is_last: false,
         agent_waiting,
+        active,
     }
 }
 
@@ -676,14 +781,8 @@ impl MultiplexerBackend for RexBackend {
     }
 
     fn read_pane(&self, pane_id: &str, lines: usize) -> Option<String> {
-        if pane_id.is_empty() {
-            return None;
-        }
         let (host, raw) = split_target(pane_id);
-        let text = rex_run_on(host, &["capture", "-b", raw, "--trim"])?;
-        let all: Vec<&str> = text.lines().collect();
-        let start = all.len().saturating_sub(lines);
-        Some(all[start..].join("\n"))
+        parse_read(&rex_run_on(host, &["do", "-e", &read_script(raw)?])?, lines)
     }
 
     fn name(&self) -> &'static str {
@@ -1197,14 +1296,41 @@ mod tests {
     /// the view) and `block.method`.
     #[test]
     fn snapshot_script_only_uses_reads_that_record_no_focus() {
-        for quiet in ["session.list", "session.attach", "block.method"] {
-            assert!(SNAPSHOT_LUA.contains(quiet), "snapshot should use {quiet}");
+        for script in [SNAPSHOT_LUA, READ_LUA] {
+            for quiet in ["session.list", "session.attach", "block.method"] {
+                assert!(script.contains(quiet), "script should use {quiet}");
+            }
+            for recording in ["session.view", "session.list_blocks", "session.describe_block"] {
+                assert!(
+                    !script.contains(&format!("\"{recording}\"")),
+                    "script must not call {recording}: it records focus history"
+                );
+            }
         }
-        for recording in ["session.view", "session.list_blocks", "session.describe_block"] {
-            assert!(
-                !SNAPSHOT_LUA.contains(&format!("\"{recording}\"")),
-                "snapshot must not call {recording}: it records focus history"
-            );
+    }
+
+    #[test]
+    fn read_script_takes_only_plain_block_ids() {
+        let script = read_script("block:01a2-ff").unwrap();
+        assert!(script.contains("block_id = \"block:01a2-ff\"") && !script.contains('@'));
+        assert_eq!(read_script(""), None);
+        assert_eq!(read_script("block:x\"}) os.exit() --"), None);
+    }
+
+    #[test]
+    fn parse_read_keeps_the_last_lines_above_the_blank_screen_rows() {
+        assert_eq!(parse_read("\"a\\nb\\nc\\n\\n  \\n\"", 2).as_deref(), Some("b\nc"));
+        assert_eq!(parse_read("\"\"", 2).as_deref(), Some(""));
+        assert_eq!(parse_read("", 2), None, "block not found prints nothing");
+    }
+
+    #[test]
+    fn only_the_focused_block_of_the_active_window_is_active() {
+        for (window, focused) in [(true, true), (true, false), (false, true)] {
+            let mut b = block("session:a", "work", "window:1", "block:x", "/tmp");
+            b.session_active_window = window;
+            b.focused = focused;
+            assert_eq!(block_to_pane(b).active, window && focused);
         }
     }
 

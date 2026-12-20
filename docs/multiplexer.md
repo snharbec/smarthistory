@@ -143,9 +143,10 @@ background: one thread per host, every 3 s, waiting up to
 `REX_REMOTE_TIMEOUT_MS` (default 10000) for an answer. A host that doesn't
 answer is asked again after a pause that doubles up to 60 s. Its last good
 snapshot stays in the list for 60 s. Every snapshot the monitor writes contains
-the latest remote rows, and the TUI takes them from there. It asks the hosts
-itself only when no monitor is running, all in parallel and waiting up to
-`REX_PROBE_TIMEOUT_MS` (default 2000).
+the latest remote rows. The picker shows those immediately, then asks any
+configured hosts missing from that snapshot in parallel. Without a monitor
+it asks all configured hosts. Each host gets `REX_REMOTE_TIMEOUT_MS` to
+answer and appears as soon as it does, without moving the selection.
 
 Each `rex -S` call over ssh opens a new connection unless ssh reuses one. With
 `ControlMaster auto`, `ControlPath ~/.ssh/cm-%C` and `ControlPersist 10m` for
@@ -165,7 +166,8 @@ one to two.
 - Showing a remote session is a client action on that host. Your Rex app has a
   separate client there, so the helper finds it by the app's label (the label
   of the client that owns `$REX_BLOCK`).
-- Remote sessions are grouped as `host:label`.
+- Running sessions show `[local]` or `[host]` before their name. Search for
+  the host, the session label, or `host:label`.
 - Only the panes view goes remote. Directory markers and reusing a session for a
   source directory still use this machine's sessions, since remote paths
   aren't local paths. Commands typed on a remote host are recorded only by a
@@ -189,8 +191,9 @@ is currently rooted there. When the user picks a row:
 
 ### `*` mode (panes) — see [`docs/modes/panes.md`](modes/panes.md)
 
-The `*` view lists every pane across every session / workspace as a tree
-(workspace header + child panes indented). Selecting:
+The `*` view lists one row per running session / workspace, followed by
+destinations labeled **Switch** or **Create**. Press `F7` or search to
+see individual panes under their sessions. Selecting:
 
 - a **pane** row stages the per-pane focus command:
   `tmux select-pane -t <id> && tmux switch-client -t <id>` /
