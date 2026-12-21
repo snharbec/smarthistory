@@ -121,7 +121,8 @@ tab, a **block** is a pane. The backend lives in
 Switching what the Rex app shows is a client action (`session.select`) that
 needs real session and window ids, so the staged commands go through small
 `smarthistory rex ...` helpers that resolve them first: `focus-pane` focuses the
-block inside its session (`rex focus`) and then shows that session and window;
+block inside its session and then shows that session and window (`--session`
+saves searching for the block);
 `focus-session` accepts an id or a label; `new` runs `rex new --json` and shows
 the created session.
 
@@ -166,6 +167,10 @@ one to two.
 - Showing a remote session is a client action on that host. Your Rex app has a
   separate client there, so the helper finds it by the app's label (the label
   of the client that owns `$REX_BLOCK`).
+- Opening the connection is the slow part of a remote switch, so the helper sends
+  one script that focuses the block, finds the app and shows the session. The app
+  refuses to switch while you are typing, and the `Enter` that picked the row
+  counts, so the script retries for about four seconds, over the same connection.
 - Running sessions show `[local]` or `[host]` before their name. Search for
   the host, the session label, or `host:label`.
 - Only the panes view goes remote. Directory markers and reusing a session for a
