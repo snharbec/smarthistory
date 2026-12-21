@@ -1914,8 +1914,21 @@ pub(crate) fn ensure_selected_context(app: &mut App) {
                 .0
                 .clone();
             app.pane_preview_inflight.insert(pane_id.clone());
+            // The session the pane lives in, from the snapshot the rows
+            // came from: Rex reads the block there without searching
+            // every session (see `read_pane_in`).
+            let session = app
+                .pane_snapshot
+                .as_ref()
+                .and_then(|rows| rows.iter().find(|p| p.pane_id == pane_id))
+                .map(|p| p.window_id.clone())
+                .filter(|s| !s.is_empty());
             std::thread::spawn(move || {
-                let text = crate::multiplexer::backend_for(kind).read_pane(&pane_id, 50);
+                let text = crate::multiplexer::backend_for(kind).read_pane_in(
+                    &pane_id,
+                    session.as_deref(),
+                    50,
+                );
                 let _ = tx.send((pane_id, text));
             });
         }

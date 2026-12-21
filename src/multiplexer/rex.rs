@@ -115,7 +115,10 @@ return table.concat(rows, "\n")
 const READ_TAIL_BYTES: usize = 32 * 1024;
 
 /// Prints the end of block `@BLOCK@`'s output (at most `@TAIL@` bytes
-/// or so), looking for it in every session.
+/// or so). It asks session `@SESSION@` first when one is given, and
+/// only searches every session when the block isn't there (no session
+/// known, or the block moved). Each session searched costs two RPCs,
+/// which adds up over `rex -S HOST` within `REX_PROBE_TIMEOUT_MS`.
 ///
 /// Not `rex capture`: like `session.view` (see [`SNAPSHOT_LUA`]) it
 /// records a focus-history entry, so moving through the `*` view's
@@ -123,31 +126,50 @@ const READ_TAIL_BYTES: usize = 32 * 1024;
 /// previewed. `session.attach` and `block.method` record nothing.
 const READ_LUA: &str = r#"
 local tail = @TAIL@
-for _, s in ipairs((rex.call("session.list", {}) or {}).sessions or {}) do
+local hint = "@SESSION@"
+local function read_in(session_id)
   local function ask(method, args)
     local ok, reply = pcall(rex.call, "block.method",
-      {session_id = s.session_id, block_id = "@BLOCK@", method = method, args = args})
+      {session_id = session_id, block_id = "@BLOCK@", method = method, args = args})
     return ok and reply or nil
   end
-  pcall(rex.call, "session.attach", {session_id = s.session_id})
+  pcall(rex.call, "session.attach", {session_id = session_id})
   local first = ask("format", {trim = true, max_bytes = tail})
-  if first then
-    if not first.id then return first.content or "" end
-    local last = ask("blob_read", {id = first.id, offset = math.max(0, (first.total or 0) - tail)})
-    return last and last.data or nil
+  if not first then return nil end
+  if not first.id then return first.content or "" end
+  local last = ask("blob_read", {id = first.id, offset = math.max(0, (first.total or 0) - tail)})
+  return last and last.data or nil
+end
+if hint ~= "" then
+  local text = read_in(hint)
+  if text ~= nil then return text end
+end
+for _, s in ipairs((rex.call("session.list", {}) or {}).sessions or {}) do
+  if s.session_id ~= hint then
+    local text = read_in(s.session_id)
+    if text ~= nil then return text end
   end
 end
 return nil
 "#;
 
-/// [`READ_LUA`] for one block. `None` when `block_id` isn't a plain Rex
+/// [`READ_LUA`] for one block, asking `session_id` first when given.
+/// `None` when `block_id` (or a given `session_id`) isn't a plain Rex
 /// id: it goes into a script, and a remote server supplied it.
-fn read_script(block_id: &str) -> Option<String> {
-    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_');
-    if block_id.is_empty() || !block_id.chars().all(plain) {
+fn read_script(block_id: &str, session_id: Option<&str>) -> Option<String> {
+    let plain = |id: &str| {
+        !id.is_empty()
+            && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_'))
+    };
+    if !plain(block_id) || session_id.is_some_and(|s| !plain(s)) {
         return None;
     }
-    Some(READ_LUA.replace("@TAIL@", &READ_TAIL_BYTES.to_string()).replace("@BLOCK@", block_id))
+    Some(
+        READ_LUA
+            .replace("@TAIL@", &READ_TAIL_BYTES.to_string())
+            .replace("@BLOCK@", block_id)
+            .replace("@SESSION@", session_id.unwrap_or("")),
+    )
 }
 
 /// The last `lines` lines of [`READ_LUA`]'s JSON-encoded reply, without
@@ -781,8 +803,18 @@ impl MultiplexerBackend for RexBackend {
     }
 
     fn read_pane(&self, pane_id: &str, lines: usize) -> Option<String> {
+        self.read_pane_in(pane_id, None, lines)
+    }
+
+    /// `session_id` is qualified like `pane_id` (see [`qualify`]); a
+    /// session on a different host than the block is ignored.
+    fn read_pane_in(&self, pane_id: &str, session_id: Option<&str>, lines: usize) -> Option<String> {
         let (host, raw) = split_target(pane_id);
-        parse_read(&rex_run_on(host, &["do", "-e", &read_script(raw)?])?, lines)
+        let session = session_id
+            .map(split_target)
+            .filter(|(session_host, _)| *session_host == host)
+            .map(|(_, s)| s);
+        parse_read(&rex_run_on(host, &["do", "-e", &read_script(raw, session)?])?, lines)
     }
 
     fn name(&self) -> &'static str {
@@ -1311,10 +1343,22 @@ mod tests {
 
     #[test]
     fn read_script_takes_only_plain_block_ids() {
-        let script = read_script("block:01a2-ff").unwrap();
+        let script = read_script("block:01a2-ff", None).unwrap();
         assert!(script.contains("block_id = \"block:01a2-ff\"") && !script.contains('@'));
-        assert_eq!(read_script(""), None);
-        assert_eq!(read_script("block:x\"}) os.exit() --"), None);
+        assert!(script.contains("local hint = \"\""));
+        assert_eq!(read_script("", None), None);
+        assert_eq!(read_script("block:x\"}) os.exit() --", None), None);
+    }
+
+    /// A known session is asked first, so a hit costs two RPCs instead
+    /// of two per session listed before it. It is checked like the
+    /// block id, since it goes into the script too.
+    #[test]
+    fn read_script_asks_the_known_session_first() {
+        let script = read_script("block:x", Some("session:a-1")).unwrap();
+        assert!(script.contains("local hint = \"session:a-1\"") && !script.contains('@'));
+        assert_eq!(read_script("block:x", Some("session:a\" os.exit() --")), None);
+        assert_eq!(read_script("block:x", Some("")), None);
     }
 
     #[test]

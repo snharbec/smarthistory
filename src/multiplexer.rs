@@ -571,6 +571,14 @@ pub trait MultiplexerBackend: Send + Sync {
     /// rendered as a placeholder, not an error.
     fn read_pane(&self, pane_id: &str, lines: usize) -> Option<String>;
 
+    /// [`Self::read_pane`] with the id of the session the pane lives
+    /// in, when the caller knows it (the `*` view's snapshot does).
+    /// Rex uses it to read the block without searching every session
+    /// for it; the other backends address panes globally and ignore it.
+    fn read_pane_in(&self, pane_id: &str, _session_id: Option<&str>, lines: usize) -> Option<String> {
+        self.read_pane(pane_id, lines)
+    }
+
     /// Backend name for status
     /// messages and the help
     /// overlay ("tmux" / "herdr").

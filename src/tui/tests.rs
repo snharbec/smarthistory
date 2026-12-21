@@ -13182,8 +13182,12 @@ fn create_persistent_session_dialog_prefills_dir_and_name_then_commits() {
 
         // Overwrite the name, as the user would, then commit.
         app.add_entry_dialog.as_mut().unwrap().fields[0].value = "renamed".to_string();
+        // A `*` snapshot from before the commit must not outlive the
+        // config reload, or the rebuilt list keeps showing it.
+        app.pane_snapshot = Some(Vec::new());
         app.commit_add_entry_dialog();
         assert!(app.add_entry_dialog.is_none(), "a successful commit closes the dialog");
+        assert!(app.pane_snapshot.is_none(), "the reload drops the stale `*` snapshot");
 
         let written = std::fs::read_to_string(repo.join(".config/smarthistory/sessions"))
             .expect("sessions file written");

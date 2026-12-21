@@ -6,6 +6,13 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `*` view: adding a session or host through the add-entry dialog kept showing
+  the pane list from when `*` opened. The reload now drops that snapshot and
+  fetches the panes again.
+- Rex: a `*` preview searched every session for its block, two RPCs per
+  session, so on a remote host with many sessions it could exceed
+  `REX_PROBE_TIMEOUT_MS` and show "No output captured". It now asks the
+  block's own session first and only searches the rest if the block moved.
 - `*` view: a running session's row had no preview ("No output captured"). It
   now previews the pane you land on when you switch to it. Pane and session
   previews start at the newest lines instead of 50 lines back.
