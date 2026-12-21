@@ -1448,7 +1448,10 @@ impl App {
                 if pane_id.is_empty() {
                     return;
                 }
-                if let Some(cmd) = self.multiplexer.focus_pane(&pane_id, &tab_id) {
+                let session = self.pane_session(&pane_id);
+                if let Some(cmd) =
+                    self.multiplexer.focus_pane_in(&pane_id, session.as_deref(), &tab_id)
+                {
                     self.selection = Some(cmd);
                     self.pick_mode = Some(PickMode::Run);
                     // Record this pane's

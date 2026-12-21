@@ -523,6 +523,18 @@ pub trait MultiplexerBackend: Send + Sync {
     ///   `agent focus` takes only agent rows.)
     fn focus_pane(&self, pane_id: &str, tab_id: &str) -> Option<String>;
 
+    /// [`Self::focus_pane`] with the id of the session the pane lives
+    /// in, when the caller knows it. Rex uses it to skip searching for
+    /// the block; the other backends ignore it.
+    fn focus_pane_in(
+        &self,
+        pane_id: &str,
+        _session_id: Option<&str>,
+        tab_id: &str,
+    ) -> Option<String> {
+        self.focus_pane(pane_id, tab_id)
+    }
+
     /// Stage a command that, when
     /// the parent shell runs it,
     /// creates a fresh context

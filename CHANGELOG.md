@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Changed
+
+- Rex: switching to a pane or session on another host is faster. It opened up to
+  four ssh connections in sequence and took a snapshot of the whole host; now one
+  script does everything over one connection.
+- Rex: a switch refused because the person is typing is retried sooner, after
+  0.1 s instead of 0.3 s.
+
 ### Added
 
 - `;` (worktree) mode is now a quick switcher:
@@ -20,6 +28,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Rex: jumping to a pane on a slow host could fail with "rex block … not found",
+  because looking it up gave up after 2 s.
 - `;` and `*`: opening a worktree whose pane had changed into a subdirectory
   created a second session. The running pane or session is now reused, and a
   name already taken by another directory gets a `-2` suffix.

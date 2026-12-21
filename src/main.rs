@@ -988,6 +988,9 @@ enum RexAction {
     FocusPane {
         /// The block to focus, e.g. `block:01a2...`.
         block_id: String,
+        /// The session it was last seen in, which saves searching for it.
+        #[arg(long)]
+        session: Option<String>,
     },
     /// Show a Rex session, given by id or label.
     FocusSession {
@@ -10296,7 +10299,9 @@ fn run_command(args: Args) -> anyhow::Result<()> {
         }
         Commands::Rex { action } => {
             let result = match action {
-                RexAction::FocusPane { block_id } => crate::multiplexer::rex::rex_focus_pane(&block_id),
+                RexAction::FocusPane { block_id, session } => {
+                    crate::multiplexer::rex::rex_focus_pane(&block_id, session.as_deref())
+                }
                 RexAction::FocusSession { session } => {
                     crate::multiplexer::rex::rex_focus_session(&session)
                 }

@@ -1918,12 +1918,7 @@ pub(crate) fn ensure_selected_context(app: &mut App) {
             // The session the pane lives in, from the snapshot the rows
             // came from: Rex reads the block there without searching
             // every session (see `read_pane_in`).
-            let session = app
-                .pane_snapshot
-                .as_ref()
-                .and_then(|rows| rows.iter().find(|p| p.pane_id == pane_id))
-                .map(|p| p.window_id.clone())
-                .filter(|s| !s.is_empty());
+            let session = app.pane_session(&pane_id);
             std::thread::spawn(move || {
                 let text = crate::multiplexer::backend_for(kind).read_pane_in(
                     &pane_id,
@@ -1984,6 +1979,17 @@ impl App {
     /// current command and cwd.
     pub(crate) fn is_panes_query(&self) -> bool {
         crate::tui::mode::panes::matches(self)
+    }
+
+    /// The session pane `pane_id` lives in, from the snapshot the `*`
+    /// rows came from.
+    pub(crate) fn pane_session(&self, pane_id: &str) -> Option<String> {
+        self.pane_snapshot
+            .as_ref()?
+            .iter()
+            .find(|p| p.pane_id == pane_id)
+            .map(|p| p.window_id.clone())
+            .filter(|s| !s.is_empty())
     }
 
     /// Toggle the `*`-mode panes filter.
