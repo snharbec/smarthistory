@@ -11746,8 +11746,16 @@ impl App {
         // `# sessions` and
         // `# hosts` blocks
         // pick up the new
-        // entries.
+        // entries. Drop the pane
+        // snapshot too, so the
+        // rebuild reads the
+        // monitor cache and starts
+        // a fresh live fetch
+        // instead of reusing what
+        // `*` saw when it opened.
         self.session_panes.clear();
+        self.pane_snapshot = None;
+        self.live_panes_request = None;
         self.refresh();
         // Close the dialog.
         self.add_entry_dialog = None;
