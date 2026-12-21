@@ -419,6 +419,7 @@ pub mod source;
 pub mod tags;
 pub mod todo;
 pub mod worktree;
+pub mod worktree_switch;
 pub mod zoxide;
 
 /// Lazy-load the selected row's preview context for every mode that

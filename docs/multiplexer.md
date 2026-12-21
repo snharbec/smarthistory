@@ -284,6 +284,9 @@ bind-key L run-shell "smarthistory last-session"
 
 For herdr, bind a key in its config to run `smarthistory last-session`.
 
+To go back to the previous git worktree of the same repository instead, use
+[`smarthistory last-worktree`](modes/worktree.md#switching-without-the-tui).
+
 ## Output capture
 
 Output capture is the second half of the "multiplexer support" story. The `+`

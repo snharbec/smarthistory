@@ -3,12 +3,8 @@
 //! Lists every `git worktree` checkout for the repo containing the
 //! current directory (`git worktree list --porcelain`), filtered by
 //! the typed body the same way every other mode filters its rows.
-//! Selecting a row reuses the exact same staging `#` Directories mode
-//! uses for its "unmarked row" path (`App::stage_directory_selection`)
-//! — rows are tagged `mode == "directory"`, the same tag Directories
-//! and Zoxide mode rows carry, so that staging function (and the
-//! `T`-marker render logic) work unchanged without needing to know
-//! which mode produced the row.
+//! This module holds the git plumbing. The rows, their markers and what
+//! Enter does live in `worktree_switch`.
 //!
 //! Beyond listing, this module backs two actions: `Action::CreateWorktree`
 //! (a step-through dialog that runs `git worktree add`) and
@@ -206,12 +202,10 @@ pub(crate) fn resolve_worktree_location(
 }
 
 /// List every worktree for the repo containing the current directory,
-/// filtered by the typed query (space-separated AND-filter over the
-/// branch name and path, same contract as every other mode). Returns
-/// an empty list (not an error) when the cwd isn't inside a git repo
-/// or the `git worktree list` call otherwise fails — the mode
-/// degrades to "no rows" with a normal empty-list message, same
-/// convention `zoxide::fetch` uses for a missing `zoxide` binary.
+/// or for the recently used repos when it isn't inside one, filtered by
+/// the typed query (space-separated AND-filter over the branch name and
+/// path, same contract as every other mode). See
+/// `worktree_switch::listing_rows` for the order and the extra rows.
 pub(crate) fn fetch(app: &mut App) -> Result<Vec<HistoryRow>> {
     // Owned (not borrowed from `app`) so the immutable borrow of `app`
     // is released immediately — the non-UTF8 guard below needs `&mut
@@ -219,8 +213,9 @@ pub(crate) fn fetch(app: &mut App) -> Result<Vec<HistoryRow>> {
     // needed at the very end to build the rows.
     let filter = app.worktree_pattern().trim().to_string();
     let filter_tokens: Vec<&str> = filter.split_whitespace().filter(|t| !t.is_empty()).collect();
-    let entries = current_repo_worktrees(app);
-    Ok(build_rows(entries, &filter_tokens, &app.home_list))
+    super::worktree_switch::ensure_listing(app);
+    let listing = app.worktree_listing.as_ref().expect("just loaded");
+    Ok(super::worktree_switch::listing_rows(listing, &filter_tokens, &app.home_list))
 }
 
 /// Every `git worktree list --porcelain` entry for the repo containing
@@ -271,6 +266,18 @@ pub(crate) struct WorktreeEntry {
     /// prefix stripped); `None` for a detached-HEAD or bare worktree.
     pub(crate) branch: Option<String>,
     pub(crate) is_bare: bool,
+    /// Git found the worktree's directory missing.
+    pub(crate) prunable: bool,
+}
+
+impl WorktreeEntry {
+    /// The branch, or a placeholder for a worktree without one.
+    pub(crate) fn label(&self) -> String {
+        if self.is_bare {
+            return "(bare)".to_string();
+        }
+        self.branch.clone().unwrap_or_else(|| "(detached)".to_string())
+    }
 }
 
 /// Parse `git worktree list --porcelain` output into entries. The
@@ -321,6 +328,8 @@ pub(crate) fn parse_worktree_list(output: &str) -> Vec<WorktreeEntry> {
                 entry.branch = Some(name.to_string());
             } else if line.trim() == "bare" {
                 entry.is_bare = true;
+            } else if line == "prunable" || line.starts_with("prunable ") {
+                entry.prunable = true;
             }
             // "HEAD <sha>" / "detached" / a trailing blank line carry
             // no information this mode's row list needs — a detached
@@ -333,7 +342,7 @@ pub(crate) fn parse_worktree_list(output: &str) -> Vec<WorktreeEntry> {
     entries
 }
 
-/// The pure part of `fetch`: given parsed `entries` in `git worktree
+/// The rows of the panes (`*`) mode's `worktrees` section: given parsed `entries` in `git worktree
 /// list`'s own order (main worktree first), filters by
 /// `filter_tokens` (case-insensitive substring over the branch name
 /// and path, AND-matched) and builds the resulting `HistoryRow` list.
@@ -349,11 +358,7 @@ pub(crate) fn build_rows(
     let total = entries.len() as i64;
     let mut rows: Vec<HistoryRow> = Vec::new();
     for (idx, entry) in entries.into_iter().enumerate() {
-        let label = if entry.is_bare {
-            "(bare)".to_string()
-        } else {
-            entry.branch.clone().unwrap_or_else(|| "(detached)".to_string())
-        };
+        let label = entry.label();
         let haystack = format!("{} {}", label, entry.path).to_lowercase();
         if !filter_tokens.is_empty() && !filter_tokens.iter().all(|tok| haystack.contains(&tok.to_lowercase())) {
             continue;

@@ -251,13 +251,10 @@ impl App {
                 self.stage_project_selection();
             }
             crate::tui::mode::ModeKind::Worktree => {
-                // `;...` queries are git-worktree rows (tagged
-                // `mode == "directory"`, same as Directories/Zoxide).
-                // Selecting one stages `cd <abs-path>` directly — no
-                // extra "save this directory?" detour, unlike
-                // `stage_zoxide_selection`; that's zoxide-specific UX
-                // this mode doesn't need.
-                self.stage_directory_selection();
+                // `;...` queries are git-worktree rows. Switches to the
+                // worktree's running session or opens a new one, once
+                // the background lookup finishes.
+                self.stage_worktree_selection();
             }
             crate::tui::mode::ModeKind::Source => {
                 // `|...` queries are source directories. Opens the
@@ -450,10 +447,19 @@ impl App {
             self.set_status_message("no worktree selected".to_string());
             return;
         };
+        if row.source == crate::tui::mode::worktree_switch::SOURCE_BRANCH {
+            self.set_status_message("this branch has no worktree to dispose".to_string());
+            return;
+        }
         let path = row.directory.clone();
         let label = row.command.clone();
+        // Outside a repository the rows come from several, so each names
+        // its own.
+        let row_root = std::path::PathBuf::from(&row.workspace_label);
         let cwd = std::env::current_dir().unwrap_or_default();
-        let Some(repo_root) = crate::tui::mode::worktree::find_repo_root(&cwd) else {
+        let Some(repo_root) = crate::tui::mode::worktree::find_repo_root(&cwd)
+            .or_else(|| (!row_root.as_os_str().is_empty()).then_some(row_root))
+        else {
             self.set_status_message("not inside a git repository".to_string());
             return;
         };
@@ -1129,261 +1135,21 @@ impl App {
                 return;
             }
         }
-        // `.command` chain. If
-        // the directory (or an
-        // ancestor) has a
-        // `.command` file, run
-        // it with the
-        // directory as the
-        // first argument. The
-        // lookup walks up the
-        // parent tree, so a
-        // `project/.command`
-        // fires for any
-        // selection under
-        // `project/`. The
-        // `.command` is run
-        // *inside* the new
-        // session (so it
-        // affects the new
-        // session's
-        // environment) via
-        // `tmux send-keys`.
-        // For the `T`-marked
-        // branch (jumping to
-        // an existing pane)
-        // we still run the
-        // command, since the
-        // user explicitly
-        // picked the row and
-        // we shouldn't second-
-        // guess their intent.
-        //
-        // Form:
-        //   tmux send-keys -t <pane> "sh <command-file> <dir>" Enter
-        //
-        // The `sh` wrapper
-        // means the file
-        // doesn't need to be
-        // executable. The
-        // first argument is
-        // always the selected
-        // directory; the
-        // .command script can
-        // use `$1` (or `$@`
-        // for the full arg
-        // list) to read it.
-        //
-        // The chain uses `;`
-        // (not `&&`) for the
-        // `T`-marked branch:
-        // the user wants the
-        // jump to happen
-        // even if the
-        // .command script
-        // fails. A `.command`
-        // author who needs
-        // the jump to fail
-        // on script failure
-        // can `exit 1` from
-        // the script and the
-        // user will see the
-        // non-zero exit in
-        // the parent shell.
-        //
-        // For the unmarked
-        // branch (new
-        // session) we *wait*
-        // for the .command
-        // to finish before
-        // switch-client, so
-        // the user lands in
-        // a session that
-        // already has the
-        // project set up.
-        // This is `&&`
-        // between the
-        // command and the
-        // switch-client.
-        if let Some(cmd_path) = crate::util::find_command_file(std::path::Path::new(directory)) {
-            let path_for_arg = crate::util::expand_home(directory).into_owned();
-            let quoted_arg = crate::util::shell_quote(&path_for_arg);
-            let quoted_cmd = crate::util::shell_quote(&cmd_path.display().to_string());
-            // The script body:
-            // `sh <file> <dir>`.
-            // The first argument
-            // is always the
-            // selected directory
-            // (the user said so).
-            let command_run = format!("sh {} {}", quoted_cmd, quoted_arg);
-            if let Some(pane_id_inner) = pane_id.as_ref() {
-                // T-marked
-                // branch: chain
-                // the bootstrap
-                // via
-                // `self.multiplexer.send_in_pane_command`
-                // (tmux
-                // `send-keys`,
-                // herdr
-                // `pane send-text`).
-                // The
-                // existing
-                // `selection`
-                // (the focus
-                // command
-                // staged
-                // above) is
-                // preserved;
-                // the
-                // bootstrap
-                // script
-                // appends
-                // after a `;`
-                // so the
-                // jump still
-                // happens
-                // even on
-                // script
-                // failure.
-                // If the
-                // backend
-                // can't build
-                // a
-                // send-in-pane
-                // command
-                // (the id is
-                // stale,
-                // etc.), we
-                // silently
-                // keep the
-                // bare focus
-                // command
-                // already
-                // staged; the
-                // user gets
-                // their jump
-                // even if the
-                // bootstrap
-                // script
-                // doesn't
-                // run.
-                if let Some(send_cmd) = self
-                    .multiplexer
-                    .send_in_pane_command(pane_id_inner, &command_run)
-                {
-                    let existing = self.selection.take().unwrap_or_default();
-                    self.selection = Some(format!("{} ; {}", existing, send_cmd));
-                }
-            } else {
-                // Unmarked
-                // branch.
-                // For tmux:
-                // the
-                // bootstrap
-                // script
-                // runs
-                // *inside*
-                // the new
-                // session's
-                // first
-                // command
-                // position
-                // (the
-                // session is
-                // created
-                // with the
-                // project
-                // already
-                // set up
-                // when
-                // `switch-client`
-                // takes
-                // effect).
-                // The shape:
-                //   tmux new-session -d -s NAME -c DIR ; sh FILE DIR ; tmux switch-client -t NAME
-                // For herdr:
-                // `workspace create`
-                // doesn't
-                // currently
-                // accept a
-                // startup
-                // command,
-                // so we
-                // degrade
-                // to the
-                // bare
-                // create
-                // command
-                // already
-                // staged
-                // (the
-                // bootstrap
-                // script
-                // would
-                // need to
-                // be
-                // re-run
-                // after
-                // the
-                // workspace
-                // is up).
-                // The
-                // user can
-                // re-select
-                // the row
-                // to
-                // retry
-                // the
-                // bootstrap
-                // once the
-                // workspace
-                // is
-                // open —
-                // smarthistory
-                // has no
-                // way to
-                // chain a
-                // send-text
-                // to a
-                // workspace
-                // it
-                // doesn't
-                // yet
-                // know
-                // the id
-                // of.
-                if self.multiplexer.name() == "tmux" {
-                    let path = crate::util::expand_home(directory).into_owned();
-                    let name = std::path::Path::new(&path)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("smarthistory")
-                        .to_string();
-                    let quoted_path = crate::util::shell_quote(&path);
-                    let quoted_name = crate::util::shell_quote(&name);
-                    self.selection = Some(format!(
-                        "tmux new-session -d -s {} -c {}; \
-                                 sh {} {}; \
-                                 tmux switch-client -t {}",
-                        quoted_name, quoted_path, quoted_cmd, quoted_arg, quoted_name
-                    ));
-                }
-                // For herdr
-                // (or any
-                // other
-                // backend
-                // without
-                // a
-                // create-with-command
-                // flag),
-                // the bare
-                // `create_command`
-                // is
-                // already
-                // staged.
-                // No-op
-                // here.
-            }
+        // Run the directory's `.command` script, if any, in the pane or
+        // session just staged.
+        if let Some(staged) = self.selection.take() {
+            let path = crate::util::expand_home(directory).into_owned();
+            let name = std::path::Path::new(&path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("smarthistory");
+            self.selection = Some(crate::tui::mode::worktree_switch::with_command_file(
+                &*self.multiplexer,
+                directory,
+                name,
+                pane_id.as_deref(),
+                staged,
+            ));
         }
         self.pick_mode = Some(PickMode::Run);
     }
@@ -1662,6 +1428,8 @@ impl App {
             "directory" => {
                 if row.source == "zoxide" {
                     self.stage_zoxide_selection();
+                } else if row.source == crate::tui::mode::worktree_switch::SOURCE_WORKTREE {
+                    self.stage_worktree_selection();
                 } else {
                     self.stage_directory_selection();
                 }

@@ -13961,8 +13961,8 @@ fn parse_worktree_list_bytes_rejects_invalid_utf8() {
 fn worktree_build_rows_preserves_list_order() {
     use crate::tui::mode::worktree::WorktreeEntry;
     let entries = vec![
-        WorktreeEntry { path: "/repo/main".to_string(), branch: Some("main".to_string()), is_bare: false },
-        WorktreeEntry { path: "/repo/feature".to_string(), branch: Some("feature".to_string()), is_bare: false },
+        WorktreeEntry { path: "/repo/main".to_string(), branch: Some("main".to_string()), is_bare: false, ..Default::default() },
+        WorktreeEntry { path: "/repo/feature".to_string(), branch: Some("feature".to_string()), is_bare: false, ..Default::default() },
     ];
     let rows = crate::tui::mode::worktree::build_rows(entries, &[], &[]);
     assert_eq!(rows.len(), 2);
@@ -13980,9 +13980,9 @@ fn worktree_build_rows_preserves_list_order() {
 fn worktree_build_rows_label_shows_branch_or_placeholder() {
     use crate::tui::mode::worktree::WorktreeEntry;
     let entries = vec![
-        WorktreeEntry { path: "/repo/main".to_string(), branch: Some("main".to_string()), is_bare: false },
-        WorktreeEntry { path: "/repo/detached".to_string(), branch: None, is_bare: false },
-        WorktreeEntry { path: "/repo/bare.git".to_string(), branch: None, is_bare: true },
+        WorktreeEntry { path: "/repo/main".to_string(), branch: Some("main".to_string()), is_bare: false, ..Default::default() },
+        WorktreeEntry { path: "/repo/detached".to_string(), branch: None, is_bare: false, ..Default::default() },
+        WorktreeEntry { path: "/repo/bare.git".to_string(), branch: None, is_bare: true, ..Default::default() },
     ];
     let rows = crate::tui::mode::worktree::build_rows(entries, &[], &[]);
     assert_eq!(rows[0].command, "main");
@@ -14001,8 +14001,9 @@ fn worktree_build_rows_filters_by_tokens_case_insensitively() {
             path: "/repo/worktrees/feature-login".to_string(),
             branch: Some("feature/login".to_string()),
             is_bare: false,
+            ..Default::default()
         },
-        WorktreeEntry { path: "/repo/main".to_string(), branch: Some("main".to_string()), is_bare: false },
+        WorktreeEntry { path: "/repo/main".to_string(), branch: Some("main".to_string()), is_bare: false, ..Default::default() },
     ];
     let rows = crate::tui::mode::worktree::build_rows(entries, &["login"], &[]);
     assert_eq!(rows.len(), 1);
@@ -14017,35 +14018,11 @@ fn worktree_build_rows_filters_by_tokens_case_insensitively() {
 fn worktree_build_rows_tags_mode_directory() {
     use crate::tui::mode::worktree::WorktreeEntry;
     let entries =
-        vec![WorktreeEntry { path: "/repo/main".to_string(), branch: Some("main".to_string()), is_bare: false }];
+        vec![WorktreeEntry { path: "/repo/main".to_string(), branch: Some("main".to_string()), is_bare: false, ..Default::default() }];
     let rows = crate::tui::mode::worktree::build_rows(entries, &[], &[]);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].mode, "directory");
     assert_eq!(rows[0].source, "worktree");
-}
-
-/// Selecting a worktree row must go through the same staging as a
-/// Directories-mode row (`stage_directory_selection`), not fall
-/// through to the generic "history mode" default.
-#[test]
-fn worktree_select_for_run_stages_cd_not_plain_command() {
-    let mut app = directories_test_app(&[]);
-    app.merged_rows = vec![crate::tui::state::HistoryRow {
-        id: -1,
-        command: "feature".to_string(),
-        directory: "/repo/feature".to_string(),
-        mode: "directory".to_string(),
-        source: "worktree".to_string(),
-        ..Default::default()
-    }];
-    app.list_state.select(Some(0));
-    app.query = ";".to_string();
-    app.select_for_run();
-    let staged = app.selection.as_deref().unwrap_or("");
-    assert!(
-        staged.contains("/repo/feature"),
-        "expected a cd/session-create command referencing the worktree path, got: {staged:?}"
-    );
 }
 
 // ---- Worktree create flow (`Action::CreateWorktree`) ----
@@ -19566,6 +19543,7 @@ fn panes_directory_test_app(zoxide_dirs: &[String], worktree_dir: &str) -> App {
             path: worktree_dir.to_string(),
             branch: Some("feature/panes-wt".to_string()),
             is_bare: false,
+            ..Default::default()
         }],
         &[],
     ));
@@ -19629,8 +19607,8 @@ fn fetch_panes_limits_zoxide_rows() {
     assert_eq!(shown[0], dirs[0], "zoxide's own frecency order is kept");
 }
 
-/// Selecting a worktree row in panes mode stages the same directory
-/// jump `;` mode does; selecting a zoxide row opens the same save
+/// Selecting a worktree row in panes mode starts the same background
+/// switch `;` mode does; selecting a zoxide row opens the same save
 /// prompt `~` mode does.
 #[test]
 fn panes_directory_rows_select_like_their_own_modes() {
@@ -19643,11 +19621,10 @@ fn panes_directory_rows_select_like_their_own_modes() {
     let wi = app.merged_rows.iter().position(|r| r.source == "worktree" && r.mode == "directory").unwrap();
     app.list_state.select(Some(wi));
     app.select_for_run();
-    let staged = app.selection.clone().expect("worktree row must stage a command");
-    assert!(staged.contains(&w), "staged command must target the worktree directory");
+    let overlay = app.source_picker.take().expect("a worktree row opens in the background");
+    assert_eq!(overlay.source_path, w);
+    app.source_job = None;
 
-    app.selection = None;
-    app.pick_mode = None;
     let zi = app.merged_rows.iter().position(|r| r.source == "zoxide" && r.mode == "directory").unwrap();
     app.list_state.select(Some(zi));
     app.select_for_run();
@@ -36489,6 +36466,7 @@ fn panes_directory_rows_show_last_visit() {
         path: path.to_string(),
         branch: Some("main".to_string()),
         is_bare: false,
+        ..Default::default()
     };
     let worktrees = vec![worktree("/nonexistent-wt"), worktree("/usr")];
     let mut rows = crate::tui::mode::panes::directory_section_rows(
@@ -37305,4 +37283,120 @@ fn new_host_connection_creates_a_rex_session() {
 fn new_host_connection_under_tmux_is_unchanged() {
     let cmd = enter_on_new_host(crate::multiplexer::MultiplexerKind::Tmux, "");
     assert!(cmd.starts_with("tmux new-session -d -s box; tmux switch-client -t box; tmux send-keys "), "staged: {cmd}");
+}
+
+/// Put a `;` row in front of the user and press Enter on it.
+fn enter_on_worktree_row(source: &str, directory: &str) -> App {
+    let mut app = directories_test_app(&[]);
+    app.multiplexer = Box::new(NamedHerdrBackend);
+    app.query = ";".to_string();
+    app.merged_rows = vec![HistoryRow {
+        directory: directory.to_string(),
+        mode: "directory".to_string(),
+        source: source.to_string(),
+        ..Default::default()
+    }];
+    app.list_state.select(Some(0));
+    app.select_for_run();
+    app
+}
+
+/// A worktree row opens in the background, and a failure closes the
+/// overlay with a message instead of leaving an empty picker.
+#[test]
+fn worktree_enter_reports_a_missing_directory() {
+    let mut app = enter_on_worktree_row("worktree", "/nowhere/feature");
+    assert!(app.source_picker.is_some(), "the overlay shows progress");
+    assert!(!app.process_source_job());
+    assert!(app.source_picker.is_none());
+    assert!(app.selection.is_none());
+    let status = app.status_message.as_ref().map(|(s, _)| s.as_str()).unwrap_or("");
+    assert!(status.contains("/nowhere/feature"), "got: {status:?}");
+}
+
+#[test]
+fn worktree_enter_on_a_gone_row_does_nothing_but_explain() {
+    let app = enter_on_worktree_row("worktree-gone", "/nowhere/feature");
+    assert!(app.source_picker.is_none() && app.source_job.is_none());
+    let status = app.status_message.as_ref().map(|(s, _)| s.as_str()).unwrap_or("");
+    assert!(status.contains("git worktree prune"), "got: {status:?}");
+}
+
+/// Background results rebuild the list without moving Enter to another
+/// worktree.
+#[test]
+fn worktree_listing_updates_keep_the_selection() {
+    use crate::tui::mode::worktree::WorktreeEntry;
+    use crate::tui::mode::worktree_switch::{
+        ListingUpdate, RepoWorktrees, WorktreeListing, WorktreeStatus,
+    };
+    let entry = |name: &str| WorktreeEntry {
+        path: format!("/nowhere/{name}"),
+        branch: Some(name.to_string()),
+        ..Default::default()
+    };
+    let (tx, rx) = mpsc::channel();
+    let mut app = directories_test_app(&[]);
+    app.worktree_listing = Some(WorktreeListing {
+        repos: vec![RepoWorktrees {
+            entries: vec![entry("a"), entry("b")],
+            visits: vec![2, 1],
+            ..Default::default()
+        }],
+        updates: Some(rx),
+        ..Default::default()
+    });
+    app.query = ";".to_string();
+    app.refresh();
+    app.list_state.select(Some(1));
+    tx.send(ListingUpdate::Status {
+        path: "/nowhere/b".to_string(),
+        status: WorktreeStatus { changed: 4, ..Default::default() },
+    })
+    .unwrap();
+    app.process_worktree_listing();
+    let row = app.selected_row().expect("still selected");
+    assert_eq!(row.directory, "/nowhere/b");
+    assert!(row.comment.starts_with("4 changed"), "got: {:?}", row.comment);
+
+    app.query = "x".to_string();
+    app.refresh();
+    assert!(app.worktree_listing.is_none(), "leaving the mode drops the listing");
+}
+
+/// `;` rows show whether Enter lands in a running pane (`T`) or creates
+/// the worktree (`+`).
+#[test]
+fn worktree_rows_draw_their_marks() {
+    use crate::tui::mode::worktree::WorktreeEntry;
+    use crate::tui::mode::worktree_switch::{ListedPane, RepoWorktrees, WorktreeListing};
+    let entry = |name: &str| WorktreeEntry {
+        path: format!("/nowhere/{name}"),
+        branch: Some(name.to_string()),
+        ..Default::default()
+    };
+    let mut app = directories_test_app(&[]);
+    app.worktree_listing = Some(WorktreeListing {
+        repos: vec![RepoWorktrees {
+            entries: vec![entry("wt-live"), entry("wt-idle")],
+            visits: vec![2, 1],
+            branches: vec!["wt-new".to_string()],
+            ..Default::default()
+        }],
+        panes: vec![ListedPane { path: "/nowhere/wt-live/src".to_string(), waiting: false }],
+        ..Default::default()
+    });
+    app.query = ";wt".to_string();
+    app.refresh();
+    let lines: Vec<String> = app
+        .merged_rows
+        .iter()
+        .map(|row| {
+            let line = crate::tui::render::render_row(row, &app, false, 0);
+            line.spans.iter().map(|s| s.content.as_ref()).collect()
+        })
+        .collect();
+    assert!(lines[0].contains(" T wt-live"), "{lines:?}");
+    assert!(lines[1].contains("   wt-idle"), "{lines:?}");
+    assert!(lines[2].contains(" + wt-new"), "{lines:?}");
 }

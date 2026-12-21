@@ -4,42 +4,84 @@
 | -------------- | ------------------------ |
 | Configurable   | `prefix.worktree=<char>` |
 
-Worktree mode lists every `git worktree` checkout for the repo containing the
-current directory (`git worktree list --porcelain`), filtered by the typed
-query. Selecting a row creates a new tmux session / herdr workspace rooted
-there — the exact same staging `#` (Directories) and `~` (Zoxide) modes use
-for an unmarked row, including the `T`-marked "jump to an already-active pane
-there instead" behavior.
+Worktree mode switches between the `git worktree` checkouts of the repo
+containing the current directory. The worktree you were in before is preselected,
+so `;` + `Enter` goes back to it, and doing the same there returns you.
 
-Requires the current directory to be inside a git repository (`git
-rev-parse --show-toplevel`) and the `git` binary on `$PATH`. Outside a repo,
-the mode is empty rather than an error — same "degrade to no rows" policy
-`~` (Zoxide) uses for a missing `zoxide` binary.
-
-Beyond listing + selecting, two actions manage worktrees from inside the
-TUI: `CreateWorktree` and `DisposeWorktree` (see below).
+Outside a git repository it lists the worktrees of the ten most recently used
+repositories (the ones [`|` mode](source.md) records), as `<repo> · <branch>`.
 
 ## What it does
 
-- `;` (empty) — every worktree for the current repo, in `git worktree
-  list`'s own order (the main worktree first).
+- `;` (empty) — every worktree, most recently visited first. The current
+  worktree comes after the others, then bare repositories, then worktrees whose
+  directory is gone.
 - `;login` — every worktree whose branch name or path contains `login`
   (substring AND across whitespace-separated tokens, same contract as every
-  other mode).
-- The first text column is the branch name (`(detached)` for a detached-HEAD
-  worktree, `(bare)` for a bare repository); the second is the shortened
-  path (`~/work/foo`).
+  other mode), then up to 20 matching branches that have no worktree yet.
+
+A visit is the newest command run in the worktree or below it, or the last
+switch smarthistory made to or from it, whichever is later. Switches are only
+recorded once the [shell server](../shell-server.md) has created its state
+directory.
+
+The first text column is the branch name (`(detached)` for a detached-HEAD
+worktree, `(bare)` for a bare repository). Notes and the shortened path follow:
+
+| Mark or note            | Meaning                                                 |
+| ----------------------- | ------------------------------------------------------- |
+| `T`                     | a pane is working in the worktree or a directory below  |
+| `+`                     | a branch without a worktree; `Enter` creates one        |
+| `current`               | the worktree the TUI runs in                            |
+| `agent waiting`         | an agent in one of its panes waits for you (herdr, Rex) |
+| `3 changed`             | uncommitted changes, including untracked files          |
+| `2 unpushed`/`1 behind` | commits compared to the upstream branch                 |
+| `no upstream`           | the branch tracks no upstream branch                    |
+| `directory is gone`     | git still lists it, but the directory is missing        |
+
+The marks are read in the background and appear as they arrive. The list is read
+again each time you enter the mode.
 
 ## Selecting a row
 
-- `Enter` on an unmarked row creates a new tmux session / herdr workspace
-  rooted at the worktree's directory and switches to it.
-- `Enter` on a `T`-marked row (a tmux / herdr pane is already active there)
-  focuses that existing pane instead of creating a duplicate session.
-- Both paths are handled by the same staging function `#` Directories mode
-  uses (`App::stage_directory_selection`) — a worktree row is tagged
-  `mode == "directory"` internally, so the rest of the TUI treats it
-  identically to a Directories-mode row.
+`Enter` goes to the first of these that exists:
+
+1. a pane sitting in the worktree's root,
+2. a pane in a directory below it (a worktree nested inside another keeps its
+   own panes),
+3. the session named after the worktree's directory and rooted there,
+4. a new session with that name, or `name-2`, `name-3`, … if another directory
+   already uses it.
+
+A `.command` file in the directory or a parent runs as it does for
+[`#` mode](directories.md).
+
+On a `+` row, `Enter` first creates the worktree under `worktree.basedir`, or
+next to the repo when that isn't set. A remote-only branch gets a local branch
+tracking it. Use the `CreateWorktree` dialog for a new branch, or to take
+uncommitted changes along.
+
+On a row whose directory is gone, `Enter` only explains how to clean it up:
+`DisposeWorktree` removes the entry, and `git worktree prune` removes all of
+them. If the directory is on a volume that isn't mounted, mount it instead.
+
+`Esc` while a session opens cancels the switch. A worktree already being created
+is still created.
+
+## Switching without the TUI
+
+`smarthistory last-worktree` switches to the previously visited worktree of the
+same repository, with the same session lookup but without running `.command` in a
+pane it reuses. Run it twice to toggle. Bind it to a key:
+
+```bash
+# ~/.tmux.conf
+bind-key W run-shell "smarthistory last-worktree --dir '#{pane_current_path}'"
+```
+
+`--dir` names a directory inside the current worktree and defaults to the working
+directory. `--print` prints the path instead, e.g. for
+`cd "$(smarthistory last-worktree --print)"`.
 
 ## Creating a worktree
 
@@ -77,14 +119,14 @@ directory as part of removing it; `n` or Cancel leaves it untouched. See
 
 ## Relationship to Directories and Zoxide mode
 
-All three modes list directories and stage the same session-creation on
-selection — the difference is the **data source**:
+All three modes list directories and open a session on selection:
 
-|                | Directories (`#`)                        | Zoxide (`~`)                          | Worktree (`;`)                             |
-| -------------- | ----------------------------------------- | -------------------------------------- | -------------------------------------------- |
-| Source         | smarthistory's `history` table + config   | zoxide's own database                  | `git worktree list` for the current repo     |
-| Ranking        | most-recent history activity              | zoxide's frecency score                | `git worktree list`'s own order              |
-| Requires       | nothing extra                             | the `zoxide` binary on `$PATH`         | being inside a git repo, `git` on `$PATH`    |
+|          | Directories (`#`)                       | Zoxide (`~`)                   | Worktree (`;`)                        |
+| -------- | --------------------------------------- | ------------------------------ | ------------------------------------- |
+| Source   | smarthistory's `history` table + config | zoxide's own database          | `git worktree list`                   |
+| Ranking  | most-recent history activity            | zoxide's frecency score        | last visit, current worktree last     |
+| Reuses   | a pane in exactly that directory        | a pane in exactly that directory | a pane anywhere in the worktree     |
+| Requires | nothing extra                           | the `zoxide` binary on `$PATH` | `git` on `$PATH`                      |
 
 ## Health check
 
@@ -94,6 +136,6 @@ repository and reports how many worktrees `git worktree list` returns.
 
 ## Cross-references
 
-- [Directories mode — the history-derived directory view; shares the exact same row-selection staging](directories.md)
-- [Zoxide mode — the zoxide-derived directory view; shares the exact same row-selection staging](zoxide.md)
+- [Directories mode — the history-derived directory view](directories.md)
+- [Zoxide mode — the zoxide-derived directory view](zoxide.md)
 - [README — multiplexer integration](../../README.md#multiplexer-integration-tmux--herdr)

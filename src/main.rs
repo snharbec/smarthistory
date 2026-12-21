@@ -685,6 +685,23 @@ enum Commands {
         #[arg(long)]
         print: bool,
     },
+    /// Switch to the worktree of the current repository that was
+    /// visited before this one, like `git switch -` for worktrees: run
+    /// it twice to toggle between two.
+    ///
+    /// Reuses the session already working in that worktree, else opens
+    /// a new one. Meant for a key binding, e.g. tmux `bind-key W
+    /// run-shell "smarthistory last-worktree --dir
+    /// '#{pane_current_path}'"`.
+    LastWorktree {
+        /// Directory inside the current worktree (default: the working
+        /// directory).
+        #[arg(long, value_name = "DIR")]
+        dir: Option<std::path::PathBuf>,
+        /// Print the previous worktree's path instead of switching.
+        #[arg(long)]
+        print: bool,
+    },
     /// Open the interactive `create-note` dialog directly, without
     /// having to launch the TUI and press the `Action::CreateNote`
     /// keybinding first.
@@ -10089,6 +10106,18 @@ fn run_command(args: Args) -> anyhow::Result<()> {
         Commands::LastSession { print } => {
             let cfg = Config::load();
             if let Err(e) = crate::mux_state::last_session_cli(cfg.multiplexer(), print) {
+                eprintln!("smarthistory: {e}");
+                std::process::exit(1);
+            }
+        }
+        Commands::LastWorktree { dir, print } => {
+            let cfg = Config::load();
+            if let Err(e) = crate::tui::mode::worktree_switch::last_worktree_cli(
+                &conn,
+                cfg.multiplexer(),
+                dir,
+                print,
+            ) {
                 eprintln!("smarthistory: {e}");
                 std::process::exit(1);
             }

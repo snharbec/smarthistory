@@ -2043,6 +2043,7 @@ fn draw_source_picker(f: &mut Frame, picker: &crate::tui::state::SourcePicker) {
     let progress = match picker.phase {
         SourcePickerPhase::Loading => Some("Reading worktrees…"),
         SourcePickerPhase::Opening => Some("Opening session…"),
+        SourcePickerPhase::Creating => Some("Creating worktree…"),
         SourcePickerPhase::Pick => None,
     };
     if let Some(progress) = progress {
@@ -5863,6 +5864,11 @@ fn empty_reason(app: &App) -> EmptyReason {
         // case far more often than a genuine zero-result search.
         ModeKind::Ag => Some("type a pattern, or install `ag` (the silver searcher)"),
         ModeKind::Codegraph => Some("type a symbol name (needs a CodeGraph index)"),
+        ModeKind::Worktree
+            if app.worktree_listing.as_ref().is_some_and(|l| !l.loading && l.repos.is_empty()) =>
+        {
+            Some("cd into a git repository once, so its worktrees can be listed")
+        }
         _ => None,
     };
     // Only the two modes whose help text is unconditional (Ag /
@@ -6213,7 +6219,15 @@ pub(crate) fn render_row<'a>(
         Span::styled(format!(" {:<5} ", row.source), Theme::dim())
     } else if !is_directory_flavored_mode {
         Span::raw("")
-    } else if row.mode == "directory" && app.directory_tmux_pane_id(&row.directory).is_some() {
+    } else if row.source == crate::tui::mode::worktree_switch::SOURCE_BRANCH {
+        Span::styled(" + ", Theme::dim())
+    } else if row.mode == "directory"
+        && if active_mode == crate::tui::mode::ModeKind::Worktree {
+            crate::tui::mode::worktree_switch::is_live(app, &row.directory)
+        } else {
+            app.directory_tmux_pane_id(&row.directory).is_some()
+        }
+    {
         Span::styled(
             " T ",
             Style::default()
@@ -6331,7 +6345,10 @@ pub(crate) fn render_row<'a>(
     if row.is_llm_preview() {
         spans.push(llm_preview_span);
     }
-    if active_mode == crate::tui::mode::ModeKind::Source {
+    if matches!(
+        active_mode,
+        crate::tui::mode::ModeKind::Source | crate::tui::mode::ModeKind::Worktree
+    ) {
         spans.push(tmux_span);
     }
 
@@ -6441,7 +6458,9 @@ pub(crate) fn render_row<'a>(
                 .add_modifier(Modifier::BOLD),
         ));
     }
-    if app.is_regex_query() {
+    if row.source == crate::tui::mode::worktree_switch::SOURCE_GONE {
+        spans.push(Span::styled(cmd_display, Theme::dimmer()));
+    } else if app.is_regex_query() {
         spans.extend(highlight_regex_matches(&cmd_display, app.query_regex.as_ref()));
     } else {
         // `tui.highlight`: use the cached syntax-highlighted
