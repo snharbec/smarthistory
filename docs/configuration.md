@@ -1248,7 +1248,7 @@ are silently ignored.
 | `prefix.zoxide`      | zoxide directories          | `~`     | directories from the local `zoxide` database, highest frecency score first; selecting one creates a new tmux session / herdr workspace there (requires the `zoxide` binary on `$PATH`) |
 | `prefix.processes`   | running processes           | `%`     | list every OS process (macOS + Linux, all users); selecting one opens a confirm dialog to send it a signal (SIGTERM by default, Tab/Shift-Tab cycles SIGKILL/SIGHUP/SIGINT)            |
 | `prefix.project`     | project picker              | `.`     | lists `type: project` notes for time tracking; selecting one sets the current project                                                                                                  |
-| `prefix.worktree`    | git worktrees                | `;`     | lists `git worktree` checkouts for the current repo; selecting one creates a new tmux session / herdr workspace there (requires being inside a git repo)                              |
+| `prefix.worktree`    | git worktrees                | `;`     | switches between the current repo's `git worktree` checkouts, most recently visited first; outside a repo, those of recently used repos |
 | `prefix.source`      | source directories           | `\|`    | visited directories containing `.git` or `build.xml`; selecting one offers its worktrees, then opens a tmux session / herdr workspace there                                            |
 | `prefix.meta`        | meta-prefix (mode picker)   | `'`     | not a search mode itself — type a partial mode name then Tab to expand/activate; see below                                                                                             |
 

@@ -2150,6 +2150,9 @@ pub(crate) struct App {
     /// The overlay's running background step. Dropping it on cancel
     /// discards a late result.
     source_job: Option<mpsc::Receiver<crate::tui::mode::source::SourceJobResult>>,
+    /// What `;` (worktree) mode lists, from entering the mode until
+    /// leaving it.
+    worktree_listing: Option<crate::tui::mode::worktree_switch::WorktreeListing>,
 
     /// Per-pane `last_touched` map (Unix
     /// epoch seconds, keyed by `pane_id`).
@@ -5193,7 +5196,7 @@ impl PrefixPicker {
                 prefix: Some(prefixes.worktree),
                 name: "worktree",
                 label: "Worktree",
-                description: "list git worktrees for the current repo; Enter stages `cd <path>`",
+                description: "switch git worktrees, most recently used first; Enter opens or reuses the session",
             },
             PrefixOption {
                 prefix: Some(prefixes.source),
@@ -5639,6 +5642,7 @@ impl App {
             worktree_create_flow: None,
             source_picker: None,
             source_job: None,
+            worktree_listing: None,
             todo_line_option: String::from("+$LINE"),
             notes_query_error: false,
             notes_date_filter: NotesDateFilter::All,
@@ -6074,11 +6078,10 @@ impl App {
         if self.is_zoxide_query() {
             crate::tui::mode::directories::ensure_multiplexer_snapshot(self);
         }
-        // Worktree mode (`;`) rows are the same story as Zoxide's,
-        // just above: plain directory rows that get the `T`-marked
-        // treatment too.
-        if self.is_worktree_query() {
-            crate::tui::mode::directories::ensure_multiplexer_snapshot(self);
+        // Worktree mode (`;`) keeps its listing only while it is active,
+        // so entering it again shows the current state.
+        if !self.is_worktree_query() {
+            self.worktree_listing = None;
         }
         // Same one-shot cache priming for the
         // `*`-prefix panes view: populate the
@@ -6367,6 +6370,11 @@ impl App {
         // command (many processes legitimately share a name) and no
         // "labeled row" concept, same reasoning as Panes mode above.
         if self.is_processes_query() {
+            return self.rows.clone();
+        }
+        // Worktree mode (`;`) puts the previous worktree first and the
+        // current one last. Sorting by age would undo that.
+        if self.is_worktree_query() {
             return self.rows.clone();
         }
         // Pass mode (`)`) rows are password-store entries — each
@@ -11972,6 +11980,7 @@ impl App {
         }
         match crate::tui::mode::worktree::remove_worktree(repo_root, path) {
             Ok(()) => {
+                self.worktree_listing = None;
                 self.refresh();
                 self.set_status_message(format!("removed worktree {path}"));
             }
@@ -13561,6 +13570,7 @@ fn run_loop(
         app.process_pane_cmdlines();
         app.process_live_panes();
         app.process_pane_previews();
+        app.process_worktree_listing();
         if app.process_source_job() {
             return Ok(());
         }

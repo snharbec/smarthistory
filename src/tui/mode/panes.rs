@@ -592,7 +592,8 @@ fn ensure_directory_sections(app: &mut App) {
         return;
     }
     let zoxide_paths = crate::tui::mode::zoxide::query_zoxide_paths();
-    let worktrees = crate::tui::mode::worktree::current_repo_worktrees(app);
+    let mut worktrees = crate::tui::mode::worktree::current_repo_worktrees(app);
+    worktrees.retain(|w| !w.prunable);
     let mut rows = directory_section_rows(zoxide_paths, worktrees, &app.home_list);
     stamp_directory_visits(app, &mut rows);
     app.panes_directory_rows = Some(rows);

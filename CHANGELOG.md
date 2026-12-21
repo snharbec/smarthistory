@@ -4,8 +4,27 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Added
+
+- `;` (worktree) mode is now a quick switcher:
+  - Worktrees are ordered by last visit, with the current one after the others,
+    so `;` + `Enter` jumps back to the previous worktree.
+  - Rows show uncommitted changes, unpushed and missing commits, waiting agents
+    and the current worktree. These are read in the background.
+  - Typing part of a branch that has no worktree offers a `+` row. `Enter`
+    creates the worktree and opens it.
+  - Outside a git repository, the worktrees of the ten most recently used
+    repositories are listed.
+- `smarthistory last-worktree [--dir DIR] [--print]` switches to the previously
+  visited worktree of the same repository. Run it twice to toggle.
+
 ### Fixed
 
+- `;` and `*`: opening a worktree whose pane had changed into a subdirectory
+  created a second session. The running pane or session is now reused, and a
+  name already taken by another directory gets a `-2` suffix.
+- Worktrees whose directory is gone are dimmed in `;`, where `Enter` explains
+  how to clean them up, and left out of `*` and the `|` picker.
 - `*` view: adding a session or host through the add-entry dialog kept showing
   the pane list from when `*` opened. The reload now drops that snapshot and
   fetches the panes again.
