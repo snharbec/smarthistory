@@ -575,6 +575,12 @@ pub(crate) fn complete(
     found
 }
 
+/// The widget turns `\n` in a line into a line break, so a line that has
+/// it for another reason would come out as a different command.
+fn is_garbled(line: &str) -> bool {
+    line.contains(['\n', '\r', '\t']) || line.contains("\\n") || line.contains("\\r")
+}
+
 fn suggest(
     line: &str,
     alias: Option<&str>,
@@ -583,8 +589,7 @@ fn suggest(
     context: &Context,
 ) -> (String, Vec<Suggestion>) {
     let nothing = || (String::new(), Vec::new());
-    // The widget turns `\n` in a suggestion into a line break.
-    if line.contains(['\n', '\r']) || line.contains("\\n") || line.contains("\\r") {
+    if is_garbled(line) {
         return nothing();
     }
     let Some(mut words) = split(line) else { return nothing() };
@@ -601,8 +606,12 @@ fn suggest(
             expansion.pop();
         }
         if !expansion.is_empty() {
-            expansion.drain(..command_at(&expansion));
             words.splice(..1, expansion);
+            // The alias can stand for a wrapper: `_` for `sudo`.
+            words.drain(..command_at(&words));
+            if words.len() < 2 {
+                return nothing();
+            }
         }
     }
     let Some(here) = Position::read(&words, file, context) else { return nothing() };
@@ -673,8 +682,8 @@ fn suggest(
             None => escape(name),
         };
         let line_after = format!("{before}{}{}{insert}{}", escape(kept), escape(stays), row.suffix);
-        // Nothing left to add.
-        if line_after == line || !seen.insert(line_after.clone()) {
+        // Nothing left to add, or not what would be run.
+        if line_after == line || is_garbled(&line_after) || !seen.insert(line_after.clone()) {
             continue;
         }
         matched_from.get_or_insert(row.base);
@@ -743,9 +752,6 @@ pub(crate) fn print(line: &str, alias: Option<&str>, limit: usize, live: Live) {
             Kind::Folder => "/",
             _ => ".",
         };
-        if s.line.contains(['\t', '\n']) {
-            continue;
-        }
         let _ = writeln!(out, "{kind}\t{flag}\t{}\t{}\t{}", s.label, s.about, s.line);
     }
     print!("{out}");
@@ -911,6 +917,11 @@ mod tests {
         assert_eq!(lines("g sta", "g=git"), ["g sta".to_string() + "sh"]);
         assert_eq!(lines("gc --al", "gc=git commit -v"), ["gc --all"]);
         assert_eq!(lines("g sta", "other=git"), Vec::<String>::new());
+        // An alias of a wrapper is followed by the command.
+        assert_eq!(lines("_ git sta", "_=sudo "), ["_ git stash"]);
+        assert_eq!(lines("_ A=1 git sta", "_=sudo"), ["_ A=1 git stash"]);
+        assert_eq!(lines("sg sta", "sg=sudo A=1 git"), ["sg stash"]);
+        assert!(lines("_ gi", "_=sudo ").is_empty(), "still typing the command");
     }
 
     #[test]
@@ -947,6 +958,11 @@ mod tests {
     fn leaves_lines_alone_that_the_widget_would_garble() {
         let specs = Specs::new("garble");
         assert!(specs.lines("echo 'a\\nb'; git c").is_empty());
+        let folder = specs.context(Live::Off).cwd;
+        for name in [r"x\name", r"x\rest", "x\nline", "x\ttab", r"x\other"] {
+            std::fs::write(folder.join(name), "").unwrap();
+        }
+        assert_eq!(specs.lines("edit x"), [r"edit x\\other"]);
     }
 
     #[test]
