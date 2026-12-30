@@ -94,7 +94,7 @@ impl OneOrMany {
 }
 
 /// A command or subcommand. The top level of a spec is one as well, and
-/// the only one with the last three fields.
+/// the only one with the last four fields.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Command {
@@ -113,6 +113,8 @@ pub(crate) struct Command {
     pub hidden: bool,
     pub until: Option<String>,
     pub values: HashMap<String, Value>,
+    /// The tool's own aliases, such as those of `git`.
+    pub aliases: Option<Value>,
     pub os: Option<String>,
     #[serde(rename = "match")]
     pub matches: Option<String>,
@@ -168,6 +170,45 @@ pub(crate) enum Choice {
 #[serde(default)]
 pub(crate) struct Value {
     pub choices: Vec<Choice>,
+    /// The output of this command.
+    pub run: Option<Vec<String>>,
+    /// The text of this file, here or in a folder above. A `*` at the end
+    /// stands for any text.
+    pub read: Option<String>,
+    /// The names in this folder; with `deep`, in its folders as well.
+    pub list: Option<String>,
+    pub deep: bool,
+    /// Where the items are, if the text is JSON.
+    pub from: Option<OneOrMany>,
+    pub each: Option<Each>,
+    /// Only items whose fields have these values.
+    #[serde(rename = "where")]
+    pub only: HashMap<String, String>,
+    /// How to take a line apart.
+    pub line: Option<OneOrMany>,
+    /// Leave out this many lines at the top, and those that start with `omit`.
+    pub skip: usize,
+    pub omit: Vec<String>,
+    /// Separates several items in one line.
+    pub between: Option<String>,
+    /// Separates several values in one argument.
+    pub split: Option<String>,
+    pub about: Option<String>,
+    pub kind: Option<String>,
+    pub priority: Option<u8>,
+    /// Only if one of these options was given, or none of them.
+    pub when: Option<String>,
+    pub unless: Option<String>,
+    /// How long the output stays current (`30s`).
+    pub cache: Option<String>,
+}
+
+/// Which fields of an item to show.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct Each {
+    pub name: String,
+    pub show: Option<String>,
+    pub about: Option<String>,
 }
 
 #[derive(Deserialize)]
