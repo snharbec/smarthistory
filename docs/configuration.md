@@ -1241,7 +1241,8 @@ completion untouched, and the trigger only fires when the cursor is at the end
 of the line (a glob word earlier in the buffer is not detected).
 
 **Inside the picker**, mode-switching is locked — the query can never leave
-files mode, and `F1`/`Ctrl-]` are disabled. Two dedicated keys:
+files mode, and `F1`/`Ctrl-]` are disabled. `Up`/`Down` or `Ctrl-P`/`Ctrl-N` move
+through the matches. Two dedicated keys:
 
 - `Ctrl-A` marks every visible row.
 - `Enter` returns every marked row's path (space-joined, individually

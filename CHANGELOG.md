@@ -25,6 +25,10 @@ All notable changes to this project will be documented in this file.
   `~/.config/smarthistory/fig`, in place of the published ones.
   `smarthistory specs status` checks them.
 - zsh: `dropdown.limit=auto` sizes the live dropdown to the terminal.
+- `Ctrl-N` / `Ctrl-P` move through completions like `Down` / `Up` everywhere: also
+  in zsh's own `Tab` menu, where they replaced the line with a history entry, in
+  the pickers of `globcomplete.enabled`, and in the tag and link list of the
+  create-note dialog.
 
 ### Changed
 

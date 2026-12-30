@@ -364,3 +364,22 @@ fn ghost_text_doesnt_wait_for_a_server_that_hangs() {
     assert!(took > Duration::from_millis(900) && took < Duration::from_secs(5), "{took:?}");
     let _ = std::fs::remove_file(socket);
 }
+
+#[test]
+fn ctrl_n_and_ctrl_p_move_in_the_tab_menu() {
+    let show = "bindkey -M menuselect '^N'; bindkey -M menuselect '^P'";
+    let Some(out) = zsh("menuselect", "", show) else { return };
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "\"^N\" down-line-or-history\n\"^P\" up-line-or-history"
+    );
+    // The user's own bindings stay, also when the snippet is read again.
+    let own = format!(
+        "bindkey -M menuselect '^N' forward-char; eval \"$(smarthistory init zsh)\"\n{show}"
+    );
+    let out = zsh("menuselect-own", "", &own).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "\"^N\" forward-char\n\"^P\" up-line-or-history"
+    );
+}
