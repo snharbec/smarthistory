@@ -1046,17 +1046,18 @@ from your history. Pick one with `Up` / `Down`:
   command as dangerous (shown in red, for example `git clean`), it only inserts;
   press `Enter` again to run the line.
 
-**`Alt-R` filters the arguments** by a part of their name or description, in upper or
-lower case: after `git commit `, `Alt-R` and `author` leaves the options that have to
+**`Ctrl-F` filters the arguments** by a part of their name or description, in upper or
+lower case: after `git commit `, `Ctrl-F` and `author` leaves the options that have to
 do with the author. What you type goes into a line of its own below the command.
 History rows are hidden meanwhile.
 
 - Matches in the name come first, and the first row is already selected. `Up` /
   `Down` or `Ctrl-P` / `Ctrl-N` move.
 - `Enter` or `Tab` inserts the selected row. Neither runs the line.
-- `Ctrl-U` empties the filter. `Esc` or `Alt-R` goes back to the whole list.
+- `Ctrl-U` empties the filter. `Esc` or `Ctrl-F` goes back to the whole list.
 
-`Ctrl-R` still opens the TUI. For another key, bind the widget after `init zsh`, for
+`Ctrl-R` still opens the TUI. `Ctrl-F` elsewhere on the line still moves right, and
+with [`dropdown.hints=on`](#dropdownhints) the list shows the keys. For another key, bind the widget after `init zsh`, for
 example `bindkey '^X/' _smarthistory_filter_start`.
 
 Aliases are followed: with `alias g=git`, `g che` suggests `checkout`. So are the

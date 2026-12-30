@@ -628,7 +628,7 @@ typeset -gi _smarthistory_complete_fd=0
 typeset -g _smarthistory_complete_line=""
 # The arguments to send in the background, empty if there is no need.
 typeset -ga _smarthistory_complete_todo
-# Alt-R: whether the arguments are being filtered, by what, and the keymap
+# Ctrl-F: whether the arguments are being filtered, by what, and the keymap
 # to go back to. See `_smarthistory_filter_start`.
 typeset -gi _smarthistory_filtering=0
 typeset -g _smarthistory_filter=""
@@ -1846,13 +1846,18 @@ _smarthistory_complete_arrived() {
 }
 zle -N _smarthistory_complete_arrived
 
-# Filter the arguments by a part of their name or description (Alt-R).
+# Filter the arguments by a part of their name or description (Ctrl-F).
 #
 # What is typed goes into `_smarthistory_filter` instead of the command
 # line. For that the filter has a keymap of its own, which also leaves the
 # usual meaning of every key alone, Ctrl-R's included. Everything that
 # closes the list ends the filter too, in `_smarthistory_dropdown_clear`.
 _smarthistory_filter_start() {
+    # Only at the end of the line, where Ctrl-F has nothing else to do.
+    if [[ $CURSOR -ne $#BUFFER && "$KEYS" == $'\C-f' ]]; then
+        zle forward-char
+        return
+    fi
     if [[ $CURSOR -ne $#BUFFER || "$BUFFER" == [[:space:]]* ]]; then
         _smarthistory_prompt_box_flush; zle -M "no arguments to filter"
         return
@@ -2140,8 +2145,9 @@ _smarthistory_list_paint() {
             hints+=("$key_esc" back "Ctrl-R" search)
         elif [[ "$_smarthistory_dropdown_enabled" = "1" ]]; then
             hints+=("$key_esc" close)
+            # Early on, as a narrow window leaves out the last ones.
             [[ "$_smarthistory_dropdown_active_kind" == "search" && -n "${_smarthistory_dropdown_kinds[-1]:-}" ]] \
-                && hints+=("Alt-R" filter)
+                && hints[3,2]=("Ctrl-F" filter)
         fi
     fi
 
@@ -4652,14 +4658,15 @@ bindkey '^G' _smarthistory_cycle_mode
 # is off, it just has nothing to visibly re-render in that case.
 # (Ctrl-t is the fzf-style file picker, `_smarthistory_file_picker`.)
 bindkey '^[t' _smarthistory_cycle_matchmode
-# Alt-r: filter the arguments in the dropdown by name or description (see
+# Ctrl-f: filter the arguments in the dropdown by name or description (see
 # `_smarthistory_filter_start`), and the keys while doing so.
 if (( _smarthistory_complete_enabled )); then
     for _smarthistory_filter_w in start end insert paste backspace erase next prev accept select; do
         zle -N _smarthistory_filter_$_smarthistory_filter_w
     done
     unset _smarthistory_filter_w
-    bindkey '^[r' _smarthistory_filter_start
+    # Not with Alt: terminals on macOS don't send it unless told to.
+    bindkey '^F' _smarthistory_filter_start
     bindkey -N _smarthistory_filter
     bindkey -M _smarthistory_filter -R ' '-'~' _smarthistory_filter_insert
     bindkey -M _smarthistory_filter -R '\M-^@'-'\M-^?' _smarthistory_filter_insert
@@ -4672,7 +4679,7 @@ if (( _smarthistory_complete_enabled )); then
         '^[OB' _smarthistory_filter_next '^[OA' _smarthistory_filter_prev \
         '^I' _smarthistory_filter_accept '^M' _smarthistory_filter_accept \
         '^J' _smarthistory_filter_accept \
-        '^[' _smarthistory_filter_end '^[r' _smarthistory_filter_end \
+        '^[' _smarthistory_filter_end '^F' _smarthistory_filter_end \
         '^G' _smarthistory_filter_end \
         '^R' _smarthistory_filter_select '^C' _smarthistory_reset_and_abort_line
 fi

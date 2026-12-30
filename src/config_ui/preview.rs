@@ -125,7 +125,7 @@ pub(super) fn list(app: &App, room: usize) -> Vec<Line<'static>> {
         (_, false) => vec![("Up/Down", "move"), ("Tab", "insert"), ("Esc", "close")],
     };
     if hints && rows.last().is_some_and(|row| !row.kind.is_empty()) {
-        keys.push(("Alt-R", "filter"));
+        keys.insert(1, ("Ctrl-F", "filter"));
     }
     // What Enter does is on the selected row. The first one never needs more.
     let marker = match (hints, unicode) {

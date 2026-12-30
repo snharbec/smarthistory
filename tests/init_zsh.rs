@@ -269,7 +269,7 @@ fn marker_says_what_enter_does() {
     assert!(d.lines[2].ends_with(" ↵ insert  │"), "needs a value: {}", d.lines[2]);
     assert!(d.lines[2].contains("checkout, co   Switch branches  "), "{}", d.lines[2]);
     let usual = d.spans.iter().find(|(t, _)| t == " ↵ insert ").unwrap().1.clone();
-    assert!(d.lines.last().unwrap().starts_with("╰─ ↑↓ move   esc close   Alt-R filter ─"), "{:?}", d.lines.last());
+    assert!(d.lines.last().unwrap().starts_with("╰─ ↑↓ move   Ctrl-F filter   esc close ─"), "{:?}", d.lines.last());
 
     let d = draw("marker-danger", "card", 70, 2, &ROWS[..1]).unwrap();
     assert!(d.lines[3].contains("…") && d.lines[3].ends_with(" ↵ insert  │"), "{}", d.lines[3]);
@@ -447,14 +447,14 @@ fn filter_keys_are_in_the_footer() {
 #[test]
 fn ctrl_r_still_opens_the_tui_search() {
     let config = "complete.enabled=on\n";
-    let show = "bindkey '^R'; bindkey '^[r'; bindkey -M _smarthistory_filter '^R'";
+    let show = "bindkey '^R'; bindkey '^F'; bindkey -M _smarthistory_filter '^R'";
     let Some(out) = zsh("filter-keys", config, show) else { return };
     let out = String::from_utf8(out.stdout).unwrap();
     assert_eq!(
         out.lines().collect::<Vec<_>>(),
         [
             "\"^R\" _smarthistory_select",
-            "\"^[r\" _smarthistory_filter_start",
+            "\"^F\" _smarthistory_filter_start",
             "\"^R\" _smarthistory_filter_select"
         ]
     );
