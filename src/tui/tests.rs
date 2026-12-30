@@ -9808,6 +9808,11 @@ fn bare_at_today_in_notes_mode_filters_by_mtime() {
     // returns both.
     app.query = "@".to_string();
     app.refresh();
+    // Only the selected note's file is read for its preview.
+    let selected = app.list_state.selected();
+    for (idx, row) in app.merged_rows().iter().enumerate() {
+        assert_eq!(row.output.is_empty(), Some(idx) != selected, "{}", row.command);
+    }
     let cmds: Vec<&str> = app
         .merged_rows()
         .iter()

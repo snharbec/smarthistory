@@ -18,7 +18,11 @@ All notable changes to this project will be documented in this file.
   is highlighted once instead of before every frame. Selecting a large binary
   file no longer reads all of it ten times a second.
 - Deleting characters no longer runs the search twice in prefix modes.
-- zsh: the first `Up` on a long history is faster.
+- `Up` / `Down` (zsh and bash) load the newest 200 matches first and the rest only
+  when you get there, so the first press no longer slows down with a long history.
+- `Ctrl-S`, `dropdown.predict` and `smarthistory next` look up the successors of
+  the last command instead of going through the whole history.
+- `@` mode reads only the selected note, not every match on every key.
 - zsh: the prompt no longer waits for the last command to be recorded. The shell
   server does it in the background, and the next history lookup or command waits
   for it if needed. With `shellintegration.osc133=off`, output capture still runs
@@ -43,6 +47,12 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- zsh: when the shell server hangs, the dropdown gives up after 1 s and stays off
+  for 30 s. It used to block every key for 10 s.
+- zsh: opening a shell no longer takes a second longer when the shell server can't
+  start.
+- zsh: `Up` with no match erased the line instead of saying so.
+- bash: `init bash` replaced an existing `DEBUG` trap. It now runs both.
 - tmux output capture stored nothing once the pane's log contained invalid UTF-8.
 - Output capture gives up after 1.5 s when `herdr` doesn't answer. It used to wait
   without a limit.

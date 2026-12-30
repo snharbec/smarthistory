@@ -20,7 +20,8 @@ _smarthistory_server_socket="{server_socket}"
 _smarthistory_server_ok=0
 if [[ -n "$_smarthistory_server_socket" ]] \
     && zmodload zsh/net/socket 2>/dev/null \
-    && zmodload zsh/system 2>/dev/null; then
+    && zmodload zsh/system 2>/dev/null \
+    && zmodload -F zsh/datetime p:EPOCHSECONDS 2>/dev/null; then
     _smarthistory_server_ok=1
 fi
 # `_smarthistory_server_call <args...>` — send one request to the shell
@@ -33,12 +34,32 @@ fi
 #
 # Waits for a pending `_smarthistory_record` first, so the answer
 # includes the last command. Set `_smarthistory_server_nowait=1` where
-# that doesn't matter.
+# that doesn't matter: for searches made while typing. Those also give
+# up after a second and then stay off for a while, so that a server that
+# hangs doesn't stall every key.
 _smarthistory_server_nowait=0
+_smarthistory_server_paused_until=0
 _smarthistory_server_call() {
-    (( _smarthistory_server_nowait )) || _smarthistory_record_wait
+    if (( ! _smarthistory_server_nowait )); then
+        _smarthistory_record_wait
+        _smarthistory_server_send "$@" || return 1
+        _smarthistory_server_receive $_smarthistory_server_fd 10
+        return
+    fi
+    if (( _smarthistory_server_ok && EPOCHSECONDS < _smarthistory_server_paused_until )); then
+        # Counts as sent, so the binary isn't run instead: it would
+        # hang too if the cause is, say, a dead network mount.
+        _smarthistory_server_sent=1
+        _smarthistory_server_out=
+        _smarthistory_server_err=
+        return 1
+    fi
     _smarthistory_server_send "$@" || return 1
-    _smarthistory_server_receive $_smarthistory_server_fd 10
+    _smarthistory_server_receive $_smarthistory_server_fd 1
+    local rc=$?
+    (( _smarthistory_server_timeout )) \
+        && _smarthistory_server_paused_until=$(( EPOCHSECONDS + 30 ))
+    return $rc
 }
 # Send a request and leave the connection open in
 # `_smarthistory_server_fd` for `_smarthistory_server_receive`.
@@ -73,7 +94,7 @@ _smarthistory_server_send() {
     done
 }
 # `_smarthistory_server_receive <fd> <timeout>` — read the reply and
-# close the connection.
+# close the connection. Sets `_smarthistory_server_timeout`.
 _smarthistory_server_receive() {
     emulate -L zsh
     # The response header's lengths are byte counts.
@@ -81,9 +102,15 @@ _smarthistory_server_receive() {
     local -i fd=$1 out_len err_len
     local buf chunk header body
     local -a hdr
-    while sysread -i $fd -t $2 chunk; do
+    local -i rc
+    while true; do
+        sysread -i $fd -t $2 chunk
+        rc=$?
+        (( rc )) && break
         buf+=$chunk
     done
+    # 4: the time is up, 5: end of the reply.
+    _smarthistory_server_timeout=$(( rc == 4 ))
     exec {fd}>&-
     header=${buf%%$'\n'*}
     [[ "$buf" == *$'\n'* && "$header" == "SH1 "* ]] || return 1
@@ -422,7 +449,8 @@ bindkey '^T' _smarthistory_file_picker
 #
 # State is cached in two module-level variables so subsequent Up presses
 # can walk the result set without re-querying the DB:
-#   _smarthistory_matches : newline-separated list of all matches
+#   _smarthistory_lines   : array of matches, newest first
+#   _smarthistory_partial : 1 while there may be older matches to load
 #   _smarthistory_index   : 0-based position of the currently shown match
 # Both are reset whenever LBUFFER changes (see the zle-line-precmd hook).
 _smarthistory_index=0
@@ -2880,7 +2908,8 @@ if [[ "$_smarthistory_commentexpand_enabled" = "1" ]]; then
 fi
 
 _smarthistory_reset_state() {
-    _smarthistory_matches=""
+    _smarthistory_lines=()
+    _smarthistory_partial=0
     _smarthistory_index=0
     _smarthistory_query_key=""
     _smarthistory_last_match=""
@@ -2954,7 +2983,7 @@ _smarthistory_cycle_matchmode() {
 }
 
 # Populate the match cache for the current (mode, pwd, prefix) triple.
-# Sets _smarthistory_matches and resets _smarthistory_index to 0.
+# Sets _smarthistory_lines and resets _smarthistory_index to 0.
 # Called by both Up and Down whenever the cache is stale.
 #
 # The cache is keyed on the *original* prefix (the LBUFFER at the
@@ -2977,6 +3006,44 @@ _smarthistory_debug_log() {
     {
         print -r -- "$(date '+%H:%M:%S') $msg" >> "$logfile" 2>/dev/null
     } || true
+}
+
+# Fetch the newest `$2` matches (0: all) for the prefix `$1` in the
+# current scope into the array `reply`.
+_smarthistory_fetch_matches() {
+    local args=("$1" --limit "$2" --no-highlight)
+    case "$_smarthistory_mode" in
+        sess)   args+=(--session) ;;
+        dir)    args+=(--directory "$PWD") ;;
+        global) ;;
+    esac
+    _smarthistory_debug_log "running: smarthistory search ${args[*]}"
+    _smarthistory_capture search "${args[@]}"
+    # Without the check, no match would become one empty match.
+    reply=()
+    [[ -n "$REPLY" ]] && reply=("${(f)REPLY}")
+}
+
+# How many matches the first Up/Down loads. Loading a long history takes
+# a noticeable moment, and few walks go further than this.
+_smarthistory_first_page=200
+_smarthistory_lines=()
+_smarthistory_partial=0
+_smarthistory_prefix=""
+
+# Load the rest of the matches once the walk gets close to the end of
+# the first page (the box shows two entries beyond the current one).
+_smarthistory_load_older() {
+    (( _smarthistory_partial && _smarthistory_index + 3 > ${#_smarthistory_lines} )) || return 0
+    _smarthistory_partial=0
+    local -a reply
+    _smarthistory_fetch_matches "$_smarthistory_prefix" 0
+    # Other shells may have added commands at the top since. Continue
+    # after the entry that was last, wherever it is now.
+    local -i n=${#_smarthistory_lines} at
+    at=${reply[(ieb:n:)${_smarthistory_lines[-1]}]}
+    (( at > ${#reply} )) && at=n
+    _smarthistory_lines+=("${(@)reply[at+1,-1]}")
 }
 
 _smarthistory_prime_cache() {
@@ -3008,23 +3075,16 @@ _smarthistory_prime_cache() {
     fi
     # Re-query with the current LBUFFER (which is the user's typed
     # prefix, since neither check fired).
-    local args=("$LBUFFER" --limit 0 --no-highlight)
-    case "$_smarthistory_mode" in
-        sess)   args+=(--session) ;;
-        dir)    args+=(--directory "$PWD") ;;
-        global) ;;
-    esac
-    _smarthistory_debug_log "prime_cache: cache MISS, running: smarthistory search ${args[*]}"
-    _smarthistory_capture search "${args[@]}"
-    _smarthistory_matches=$REPLY
+    _smarthistory_debug_log "prime_cache: cache MISS"
+    local -a reply
+    _smarthistory_prefix=$LBUFFER
+    _smarthistory_fetch_matches "$_smarthistory_prefix" $_smarthistory_first_page
+    _smarthistory_lines=("${(@)reply}")
+    _smarthistory_partial=$(( ${#reply} >= _smarthistory_first_page ))
     _smarthistory_index=0
     _smarthistory_query_key="$query_key"
     _smarthistory_last_match=""
-    # Splitting a long history takes a while; only count for the log.
-    [ "$SMARTHISTORY_DEBUG" = "1" ] || return 0
-    local -a match_lines
-    match_lines=(${(f)_smarthistory_matches})
-    _smarthistory_debug_log "prime_cache: got ${#match_lines} match(es) (LBUFFER=[$LBUFFER], PWD=[$PWD])"
+    _smarthistory_debug_log "prime_cache: got ${#_smarthistory_lines} match(es) (LBUFFER=[$LBUFFER], PWD=[$PWD])"
 }
 
 _smarthistory_unescape() {
@@ -3211,13 +3271,6 @@ _smarthistory_prediction_prev() {
 # adds a read-only preview on top; it never feeds back into which
 # command gets recalled.
 #
-# Reads `_smarthistory_index` and `_smarthistory_lines` from the
-# caller's scope rather than taking parameters — zsh's function scoping
-# is dynamic by default, so the `local` copies `_smarthistory_up_history`/
-# `_smarthistory_down_history` already built are visible here as long as
-# this is always called from within one of those two function bodies
-# (never standalone), which it is.
-#
 # `_smarthistory_lines` is newest-first, so a larger index is an OLDER
 # entry. The window is the current index plus the next two older
 # entries, clamped to the end of the list. Candidates are appended
@@ -3339,11 +3392,7 @@ _smarthistory_up_history() {
     # Always use smarthistory, even with an empty LBUFFER (an empty
     # query means "give me the oldest command in the current scope").
     _smarthistory_prime_cache
-    # Split the newline-joined match list into a real array. Using
-    # `local -a` + assignment is the only reliable way to get the
-    # correct element count in zsh.
-    local -a _smarthistory_lines
-    _smarthistory_lines=("${(f)_smarthistory_matches}")
+    _smarthistory_load_older
     local n=${#_smarthistory_lines}
     if [ $n -eq 0 ]; then
         _smarthistory_prompt_box_flush; zle -M "no history matches"
@@ -3433,8 +3482,6 @@ _smarthistory_down_history() {
     # the very first key pressed, or because repeated Down presses
     # walked all the way back to "now."
     _smarthistory_prime_cache
-    local -a _smarthistory_lines
-    _smarthistory_lines=("${(f)_smarthistory_matches}")
     local n=${#_smarthistory_lines}
     if [ $n -eq 0 ]; then
         _smarthistory_prompt_box_flush; zle -M "no history matches"

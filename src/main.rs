@@ -7810,8 +7810,9 @@ fn report_command_rows(
 /// `Commands::Next` (CLI: `smarthistory next`), `Ctrl-S`
 /// (`_smarthistory_next_history`), and the dropdown's
 /// `dropdown.predict` empty-line prediction. Pairs every `history`
-/// row with whatever ran immediately after it (SQLite's `LEAD()`
-/// window function, ordered by timestamp), then returns the most
+/// row with whatever ran immediately after it (looked up
+/// per occurrence of `command`, so the cost doesn't grow with the
+/// whole history), then returns the most
 /// frequent successors of `command`, `(next_command, frequency)`,
 /// ranked by frequency descending (alphabetical tie-break).
 ///
@@ -7821,7 +7822,7 @@ fn report_command_rows(
 /// only the OUTPUT would still let a command from an unrelated
 /// directory/session count as "next" just because it happened to be
 /// chronologically adjacent in the unfiltered table; scoping the
-/// CTE's input instead means a concurrently running pane's command
+/// lookups instead means a concurrently running pane's command
 /// can never spuriously count as this scope's successor. `None` for
 /// both means the historical unscoped (global) behavior.
 fn next_command_candidates(
@@ -7831,39 +7832,41 @@ fn next_command_candidates(
     directory: Option<&str>,
     session_id: Option<&str>,
 ) -> anyhow::Result<Vec<(String, i64)>> {
-    let mut scope_clause = String::new();
-    let mut scope_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-    if let Some(dir) = directory {
-        scope_clause.push_str(" AND directory = ?");
-        scope_params.push(Box::new(dir.to_string()));
+    // Applied to both the command (`a`) and its successor (`b`).
+    // Numbered parameters, because each is used twice.
+    let mut scope = [String::new(), String::new()];
+    let limit = limit as i64;
+    let mut all_params: Vec<&dyn rusqlite::ToSql> = vec![&command, &limit];
+    for (column, value) in [("directory", &directory), ("session_id", &session_id)] {
+        if value.is_some() {
+            all_params.push(value);
+            for (clause, table) in scope.iter_mut().zip(["a", "b"]) {
+                clause.push_str(&format!(" AND {table}.{column} = ?{}", all_params.len()));
+            }
+        }
     }
-    if let Some(sid) = session_id {
-        scope_clause.push_str(" AND session_id = ?");
-        scope_params.push(Box::new(sid.to_string()));
-    }
+    let [scope_a, scope_b] = scope;
     let sql = format!(
         "
-        WITH pairs AS (
-            SELECT
-                command,
-                LEAD(command) OVER (ORDER BY timestamp ASC, id ASC) AS next_cmd
-            FROM history
-            WHERE 1=1{scope_clause}
+        WITH successors AS MATERIALIZED (
+            SELECT (
+                SELECT b.command FROM history b
+                WHERE (b.timestamp, b.id) > (a.timestamp, a.id){scope_b}
+                ORDER BY b.timestamp ASC, b.id ASC
+                LIMIT 1
+            ) AS next_cmd
+            FROM history a
+            WHERE a.command = ?1{scope_a}
         )
         SELECT next_cmd, COUNT(*) AS freq
-        FROM pairs
-        WHERE command = ? AND next_cmd IS NOT NULL
+        FROM successors
+        WHERE next_cmd IS NOT NULL
         GROUP BY next_cmd
         ORDER BY freq DESC, next_cmd ASC
-        LIMIT ?
+        LIMIT ?2
         "
     );
     let mut stmt = conn.prepare(&sql)?;
-    let mut all_params: Vec<&dyn rusqlite::ToSql> =
-        scope_params.iter().map(|p| p.as_ref()).collect();
-    all_params.push(&command);
-    let limit_i64 = limit as i64;
-    all_params.push(&limit_i64);
     let rows = stmt.query_map(&all_params[..], |row| {
         let next: String = row.get(0)?;
         let freq: i64 = row.get(1)?;
