@@ -54,6 +54,8 @@ pub(crate) struct Context {
     pub home: PathBuf,
     /// Where the output of commands is cached.
     pub cache: PathBuf,
+    /// The database to learn from, `None` for the order of the spec.
+    pub history: Option<PathBuf>,
     /// The commands whose output isn't current, and how long it would be.
     pub pending: RefCell<Vec<(Vec<String>, Duration)>>,
 }
@@ -783,6 +785,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(root.join("home/project/src")).unwrap();
             Place(Context {
+                history: None,
                 live,
                 cwd: root.join("home/project/src"),
                 home: root.join("home"),

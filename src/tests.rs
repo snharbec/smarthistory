@@ -488,6 +488,33 @@
         assert!(!delete_comment(&conn, "nope").unwrap());
     }
 
+    #[test]
+    fn a_new_run_replaces_the_duration() {
+        let conn = import_test_db();
+        let duration = |row: Option<HistoryExportRow>| {
+            if let Some(row) = row {
+                import_history_rows(&conn, &[row], "here", 1).unwrap();
+            }
+            conn.query_row("SELECT duration_ms FROM history", [], |r| r.get::<_, Option<i64>>(0)).unwrap()
+        };
+        upsert_history_row(&conn, "make", "/d", "s", 0, Some(1500)).unwrap();
+        assert_eq!(duration(None), Some(1500));
+        upsert_history_row(&conn, "make", "/d", "s", 0, None).unwrap();
+        assert_eq!(duration(None), None, "the last run's isn't known");
+        let run = |timestamp, duration_ms| Some(HistoryExportRow {
+            timestamp,
+            duration_ms,
+            ..export_row("make", "/d", "s")
+        });
+        assert_eq!(duration(run(5, Some(5))), None, "an older run");
+        let later = i64::from(u32::MAX);
+        assert_eq!(duration(run(later, None)), None);
+        assert_eq!(duration(run(later, Some(7))), Some(7), "the same run, now with its duration");
+        assert_eq!(duration(run(later, None)), Some(7));
+        let texts = [0, 340, 1000, 9990, 45_000, 125_000, 4_200_000].map(crate::util::format_duration_ms);
+        assert_eq!(texts, ["0ms", "340ms", "1.0s", "9.9s", "45s", "2m05s", "1h10m"]);
+    }
+
     /// An empty database with the real schema.
     fn import_test_db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();

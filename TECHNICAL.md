@@ -741,10 +741,12 @@ clears the buffer.
 ### CLI commands
 
 ```
-smarthistory add <command> --exit-code <status>
+smarthistory add <command> --exit-code <status> [--duration-ms <ms>]
 smarthistory search [QUERY] [--directory <dir>] [--session] [--exit-code OK|ERROR]
+                     [--failed] [--since T] [--until T] [--host H] [--longer-than D] [--sort newest|slowest]
                      [--fields f1,f2,...] [--limit N] [--no-highlight] [--ansi off|bold|full]
 smarthistory select [QUERY] [--directory <dir>] [--session] [--exit-code OK|ERROR]
+                     [--failed] [--since T] [--until T] [--host H] [--longer-than D] [--sort newest|slowest]
                      [--fields f1,f2,...] [--limit N] [--no-highlight] [--ansi off|bold|full]
 smarthistory list  [--fields f1,f2,...] [--table]
 smarthistory clean [QUERY] [--directory <dir>] [--session] [--exit-code OK|ERROR]
@@ -752,11 +754,14 @@ smarthistory clean [QUERY] [--directory <dir>] [--session] [--exit-code OK|ERROR
 smarthistory next  <COMMAND> [--limit N] [--directory <dir>] [--session]
 smarthistory tui   [--mode SESS|DIR|GLOBAL] [--prefix <char>] [QUERY]
 smarthistory import-atuin
+smarthistory import-zsh  [FILE]
+smarthistory import-bash [FILE]
 smarthistory export <FILE|-> [--since T] [--until T] [--changed-since T] [--exclude-host H]
                      [--history-only] [--no-output]
-smarthistory import <FILE|->
-smarthistory sync  <HOST> [--since T] [--push-only|--pull-only] [--with-output]
+smarthistory import <FILE|-> [--keep-comments] [--restore-deleted]
+smarthistory sync  [HOST] [--since T] [--push-only|--pull-only] [--with-output]
                      [--remote-command CMD]
+smarthistory sync  [HOST] --status
 smarthistory init  zsh
 smarthistory project report [--day <YYYY-MM-DD>|today|yesterday] [--project <slug>] [--min-duration <secs>]
 smarthistory project select <slug>
@@ -781,12 +786,31 @@ smarthistory comments list|add|delete
   machines' clocks are never compared. `history.host` is NULL for rows run
   on this machine and the origin's host label otherwise; `--exclude-host`
   keeps a machine from being sent its own rows.
+- Deletions (`src/deletions.rs`): deleting a row writes a SHA-256 hash of its
+  `(command, directory, session_id)` and its `timestamp` to `deletions`; a comment
+  gets a hash of its command and the time of the deletion. Exports carry them, and
+  the importing side deletes what matches and isn't newer, remembers them, and
+  leaves such rows out of later imports. Triggers keep
+  `command_comments.updated_at` for the comparison. `prune`, and `update` when two
+  rows become one, delete without remembering.
+- Automatic sync: `add`, `capture-tmux` and `capture-herdr` compare
+  `sync_peers.tried_at` with `sync.interval` and, if one is due, start a detached
+  `sync --auto`. That takes `sync.lock` next to the database, uses `ssh` with
+  `BatchMode=yes` and a connect timeout unless `SMARTHISTORY_SSH` is set, and
+  leaves its result in `sync_peers` for `sync --status`.
+- `history.duration_ms` is the time from the zsh `preexec` hook, or from the
+  expansion of `PS0` in bash 5, to the next prompt. It is NULL if unknown, and
+  replaced along with `exit_code` when a command runs again.
+- `import-zsh` and `import-bash` (`src/importers.rs`) add a row with an empty
+  directory for each command that isn't in the history yet. Commands without a time
+  are placed before the oldest row.
 - `search` and `select` are similar; `select` exists primarily as a hook for
   `fzf` and returns up to 1000 rows. `--session` is a boolean flag — when set,
   the current `$SMART_HISTORY_SESSION` env var is used as the filter.
 - `--fields` accepts a comma-separated list (or repeat the flag). Available
   fields: `command`, `directory`, `session_id`, `exit_code`, `timestamp`, `id`,
-  plus derived `time`, `diff`, `base`.
+  `host`, `duration_ms`, `comment`, `output`, plus derived `time`, `diff`, `base`,
+  `duration`.
 - `--limit N` caps the number of returned rows; `0` means no limit.
 - `--no-highlight` disables the bracket / ANSI-bold marker around the search
   substring. Used internally by the line-editor widget; rarely needed from the

@@ -508,6 +508,7 @@ pub(crate) fn pages() -> Vec<Page> {
                     false,
                 ),
                 switch("complete.live", "Live values", "Runs git and others to suggest branches and the like", true),
+                switch("complete.learn", "Usual ones first", "Sorts arguments by how often your history has them", true),
                 number("complete.history", "History rows", "Commands from history above the arguments", "3", 0, 1),
                 switch("autosuggest.enabled", "Ghost text", "Shows the rest of the newest match after the cursor", false),
                 switch("globcomplete.enabled", "File patterns", "Tab after *.rs picks a file in the TUI", false),

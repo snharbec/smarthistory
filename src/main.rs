@@ -348,6 +348,10 @@ enum Commands {
         /// `run`, `cached` (only use earlier output) or `off`.
         #[arg(long, default_value = "run", value_parser = ["run", "cached", "off"])]
         live: String,
+        /// Keep the order of the specs instead of putting first what the
+        /// history has most often.
+        #[arg(long)]
+        no_learn: bool,
         /// The most suggestions to print.
         #[arg(long, default_value_t = 100)]
         limit: usize,
@@ -2139,6 +2143,7 @@ fn print_config_list<W: std::fmt::Write>(f: &mut W, cfg: &Config) {
     let _ = writeln!(f, "  dropdown.icons = {}", cfg.dropdown_icons);
     let _ = writeln!(f, "  complete.enabled = {}", if cfg.complete_enabled { "on" } else { "off" });
     let _ = writeln!(f, "  complete.live = {}", if cfg.complete_live { "on" } else { "off" });
+    let _ = writeln!(f, "  complete.learn = {}", if cfg.complete_learn { "on" } else { "off" });
     let _ = writeln!(f, "  complete.history = {}", cfg.complete_history);
     let _ = writeln!(f, "  dropdown.panel = {}", cfg.dropdown_panel);
     let _ = writeln!(f, "  dropdown.minchars = {}", cfg.dropdown_min_chars);
@@ -2664,6 +2669,8 @@ pub struct Config {
     /// Whether that may run commands, for values such as branch names.
     /// Set via `complete.live=on|off`.
     complete_live: bool,
+    /// Suggest the usual arguments first (`complete.learn`).
+    complete_learn: bool,
     /// How many history rows are listed above those suggestions. Set via
     /// `complete.history`.
     complete_history: usize,
@@ -3272,6 +3279,7 @@ impl Config {
             dropdown_hints: false,
             complete_enabled: false,
             complete_live: true,
+            complete_learn: true,
             complete_history: 3,
             dropdown_icons: "ascii".to_string(),
             dropdown_panel: "none".to_string(),
@@ -3591,6 +3599,9 @@ impl Config {
                 }
                 "complete.live" => {
                     self.complete_live = crate::util::parse_bool(value, true);
+                }
+                "complete.learn" => {
+                    self.complete_learn = crate::util::parse_bool(value, true);
                 }
                 "complete.history" => match value.trim().parse::<usize>() {
                     Ok(n) => self.complete_history = n,
@@ -9947,16 +9958,16 @@ fn run_command(args: Args) -> anyhow::Result<()> {
     if matches!(args.command, Commands::RecordSource) {
         return crate::sources::record_current_directory();
     }
-    // Neither needs the database, and `complete` runs on every key.
+    // Neither needs the schema, and `complete` runs on every key.
     match &args.command {
         #[cfg(unix)]
-        Commands::Complete { line, alias, live, limit } => {
+        Commands::Complete { line, alias, live, no_learn, limit } => {
             let live = match live.as_str() {
                 "run" => crate::complete::Live::Run,
                 "cached" => crate::complete::Live::Cached,
                 _ => crate::complete::Live::Off,
             };
-            crate::complete::print(line, alias.as_deref(), *limit, live);
+            crate::complete::print(line, alias.as_deref(), *limit, live, !no_learn);
             return Ok(());
         }
         #[cfg(not(unix))]
@@ -11149,6 +11160,9 @@ fn run_command(args: Args) -> anyhow::Result<()> {
                     }
                     "complete.live" => {
                         println!("{}", if cfg.complete_live { "on" } else { "off" })
+                    }
+                    "complete.learn" => {
+                        println!("{}", if cfg.complete_learn { "on" } else { "off" })
                     }
                     "complete.history" => println!("{}", cfg.complete_history),
                     "dropdown.hints" => {

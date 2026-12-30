@@ -79,6 +79,10 @@ The [`JIRA_*` variables](#jira---mode) can only be set in the environment.
   - [`capturelines`](#capturelines)
   - [`capturelines.<cmd>`](#capturelinescmd)
   - [`shellintegration.osc133`](#shellintegrationosc133)
+- [Sync](#sync)
+  - [`sync.hosts`](#synchosts)
+  - [`sync.interval`](#syncinterval)
+  - [`sync.remotecommand`](#syncremotecommand)
 - [History list & filtering](#history-list--filtering)
   - [`duplicatefilter`](#duplicatefilter)
   - [`initialmode`](#initialmode)
@@ -111,6 +115,7 @@ The [`JIRA_*` variables](#jira---mode) can only be set in the environment.
   - [`complete.enabled`](#completeenabled)
   - [`complete.history`](#completehistory)
   - [`complete.live`](#completelive)
+  - [`complete.learn`](#completelearn)
 - [Autosuggestions](#autosuggestions)
   - [`autosuggest.enabled`](#autosuggestenabled)
 - [Comment expansion](#comment-expansion)
@@ -200,10 +205,10 @@ history.ignore=ls
 - `#` starts a comment in the config file, so a pattern can't contain it. A pattern
   of only `*` isn't used.
 - It counts for zsh and bash, for `smarthistory capture`, and for what `import`,
-  `import-atuin` and `sync` bring in from elsewhere. It applies from the next
+  `import-atuin`, `import-zsh`, `import-bash` and `sync` bring in from elsewhere. It applies from the next
   command on, also in open shells.
-- **What is already recorded stays.** Remove it with `smarthistory clean 'TOKEN='`,
-  on every machine you sync with.
+- **What is already recorded stays.** Remove it with `smarthistory clean 'TOKEN='`.
+  The next sync deletes it on the other machines too.
 - It only concerns smarthistory's own database. The shell keeps its own history file
   (see `HISTORY_IGNORE` in zsh and `HISTIGNORE` in bash), and tmux pane logs contain
   everything on the screen.
@@ -320,6 +325,59 @@ shellintegration.osc133=off   # if some terminal/multiplexer ever mishandles the
 ```
 
 ---
+
+## Sync
+
+`smarthistory sync` exchanges command history with other machines over ssh. The
+[README](../README.md#syncing-history-between-machines) describes what it does.
+
+### `sync.hosts`
+
+|             |                                        |
+| ----------- | -------------------------------------- |
+| **Type**    | Space-separated list of ssh host names |
+| **Default** | —                                      |
+
+The machines that `smarthistory sync` syncs with when it isn't given one. The names
+go to `ssh`, so aliases from `~/.ssh/config` work.
+
+It is enough to set this on one of two machines, as a sync goes both ways. With
+three or more, let one that is usually on have the others in its list, or each of
+the others have that one.
+
+### `sync.interval`
+
+|             |                        |
+| ----------- | ---------------------- |
+| **Type**    | `off` \| minutes       |
+| **Default** | `off`                  |
+
+How often to sync with them by itself:
+
+```sh
+sync.hosts=laptop server
+sync.interval=15
+```
+
+Recording a command starts a sync in the background if the last one, or the last
+try, is this long ago. The prompt doesn't wait for it. While you run no commands,
+nothing is synced.
+
+Nobody can answer questions there, so `ssh laptop true` must work without a
+password; use a key that is in your ssh agent, or one without a passphrase. A
+machine that can't be reached is tried again after the same time.
+`smarthistory sync --status` shows the last success and the last error.
+
+### `sync.remotecommand`
+
+|             |                 |
+| ----------- | --------------- |
+| **Type**    | Shell command   |
+| **Default** | `smarthistory`  |
+
+How to run smarthistory on the other machines. Set it to a full path such as
+`~/.cargo/bin/smarthistory` if ssh doesn't find it: a shell without a terminal often
+has a shorter `PATH`. `--remote-command` overrides it.
 
 ## History list & filtering
 
@@ -1161,6 +1219,19 @@ and only the tool you are typing or one of git, kubectl, docker, conda, rustc, n
 and tmux, never an interpreter such as `sh` or `python`. Their output is cached
 next to the shell server's socket, readable only by you, for as long as the spec
 says (usually some seconds).
+
+### `complete.learn`
+
+| | |
+|---|---|
+| **Type** | `on` \| `off` |
+| **Default** | `on` |
+
+Puts the subcommands, options and values first that you use most, going by the
+newest 2000 commands of the tool in your history. Options are counted for each
+subcommand, so `git commit` and `git log` have their own favorites. What fits the
+typed text better still comes before what is used more, and files keep their order.
+With `off`, everything is in the order of the specs.
 
 ## Autosuggestions
 
@@ -2218,6 +2289,9 @@ exist?" reference; the sections above are the long-form per-key docs.
 | `capturelines`                  | `ALL` \| int                      | `20`                                                             | [Capture & output](#capture--output)                                      |
 | `capturelines.<cmd>`            | `ALL` \| int                      | —                                                                | [Capture & output](#capture--output)                                      |
 | `shellintegration.osc133`       | `on` \| `off`                     | `on`                                                              | [Capture & output](#capture--output)                                      |
+| `sync.hosts`                    | list                              | —                                                                | [Sync](#sync)                                                             |
+| `sync.interval`                 | `off` \| minutes                  | `off`                                                            | [Sync](#sync)                                                             |
+| `sync.remotecommand`            | string                            | `smarthistory`                                                   | [Sync](#sync)                                                             |
 | `duplicatefilter`               | `on` \| `off`                     | `on`                                                             | [History list & filtering](#history-list--filtering)                      |
 | `initialmode`                   | enum                              | `SESS`                                                           | [History list & filtering](#history-list--filtering)                      |
 | `zsh.mode`                      | `sess` \| `dir` \| `global`       | `sess`                                                           | [History list & filtering](#history-list--filtering)                      |
@@ -2235,6 +2309,7 @@ exist?" reference; the sections above are the long-form per-key docs.
 | `complete.enabled`              | `on` \| `off`                     | `off`                                                            | [Argument completion](#argument-completion)                               |
 | `complete.history`              | non-negative int                  | `3`                                                              | [Argument completion](#argument-completion)                               |
 | `complete.live`                 | `on` \| `off`                     | `on`                                                             | [Argument completion](#argument-completion)                               |
+| `complete.learn`                | `on` \| `off`                     | `on`                                                             | [Argument completion](#argument-completion)                               |
 | `dropdown.look`                 | `box` \| `plain` \| `card`        | `box`                                                            | [Live dropdown completion](#live-dropdown-completion)                     |
 | `dropdown.hints`                | `on` \| `off`                     | `off`                                                            | [Live dropdown completion](#live-dropdown-completion)                     |
 | `dropdown.icons`                | `ascii` \| `unicode` \| `nerd` \| `none` | `ascii`                                                          | [Live dropdown completion](#live-dropdown-completion)                     |

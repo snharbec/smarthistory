@@ -449,7 +449,8 @@ pub(crate) fn print_status(conn: &Connection, host: Option<&str>, cfg: &Config) 
         minutes => println!("Automatic sync: every {minutes} min while you work"),
     }
     for host in hosts {
-        let state: Option<(Option<i64>, Option<i64>, Option<i64>, Option<String>)> = conn
+        type State = (Option<i64>, Option<i64>, Option<i64>, Option<String>);
+        let state: Option<State> = conn
             .query_row(
                 "SELECT synced_at, MAX(COALESCE(pulled_until, 0), COALESCE(pushed_until, 0)), tried_at, error \
                  FROM sync_peers WHERE peer = ?1",

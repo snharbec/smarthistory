@@ -636,6 +636,8 @@ typeset -gi _smarthistory_complete_history=3
 # (branches, scripts, ...) and gets the others in the background, which
 # takes the shell server; `off` runs nothing (`complete.live=off`).
 typeset -g _smarthistory_complete_live="off"
+# `--no-learn`: keep the order of the specs (`complete.learn=off`).
+typeset -ga _smarthistory_complete_order
 # The background request: its connection, and the line it is for.
 typeset -gi _smarthistory_complete_fd=0
 typeset -g _smarthistory_complete_line=""
@@ -652,6 +654,8 @@ if [[ "$_smarthistory_dropdown_enabled" = "1" \
     (( _smarthistory_server_ok )) \
         && [[ "$(_smarthistory_run config get complete.live 2>/dev/null)" == "on" ]] \
         && _smarthistory_complete_live="cached"
+    [[ "$(_smarthistory_run config get complete.learn 2>/dev/null)" == "off" ]] \
+        && _smarthistory_complete_order=(--no-learn)
     _smarthistory_complete_history=$(_smarthistory_run config get complete.history 2>/dev/null)
 fi
 # How the list is drawn (`dropdown.look`): "box" (the original frame),
@@ -1787,7 +1791,7 @@ _smarthistory_dropdown_rows() {
 _smarthistory_complete_fetch() {
     (( _smarthistory_complete_enabled && $1 > 0 )) || return 0
     [[ "$LBUFFER" == *[^[:space:]][[:space:]]* ]] || return 0
-    local -a args=(--line "$LBUFFER" --limit "$1") words lines fields
+    local -a args=(--line "$LBUFFER" --limit "$1" $_smarthistory_complete_order) words lines fields
     # The command word after the last separator, if it is an alias.
     words=(${(z)LBUFFER})
     local -i at=${words[(I)(;|\||\|\||\|&|&|&&|\()]}
