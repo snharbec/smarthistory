@@ -2532,7 +2532,7 @@ pub struct Config {
     /// runs, `ESC ] 133 ; D ; <exit_code> BEL` right after) around
     /// every command. `capture-tmux`/`capture-herdr` use these as an
     /// exact replacement for the `find_command_line`/
-    /// `next_prompt_boundary` text heuristics when present, falling
+    /// `looks_like_prompt` text heuristics when present, falling
     /// back to those heuristics unchanged when absent (an
     /// un-resourced older session, a non-zsh shell, or this toggle
     /// off). Default `true`: unlike most opt-in toggles here, this
@@ -5253,150 +5253,143 @@ fn store_output(conn: &Connection, history_id: i64, output: &str) -> anyhow::Res
     Ok(())
 }
 
-/// Read `file` and extract the command line matching `command` and up
-/// to the configured number of lines. The search starts from the
-/// end of the file and walks backward to find the last occurrence of
-/// a line containing `command`. The returned string includes that
-/// line and the following lines.
-///
-/// If the command is not found on the first pass, the function retries
-/// up to 5 times with a 100 ms delay between attempts. This handles
-/// the race condition where the tmux log file hasn't been flushed
-/// yet by the time the precmd hook runs.
-///
-/// The search prefers lines where the command text appears at the
-/// END of the line (i.e. the prompt+command line, like `$ ls -la`)
-/// over lines that merely contain the command as a substring. This
-/// avoids false matches on output lines that happen to include the
-/// command text (e.g. `echo ls` produces an output line `ls`).
-/// Extract the output of `command` from a pane buffer
-/// (a list of lines). This is the source-agnostic core of
-/// the capture pipeline: it scans the lines for the command
-/// line, strips ANSI, and returns the N lines after it
-/// (or until the next prompt boundary for `ALL`).
+/// Record a command together with its output, in one transaction:
+/// every commit waits for the disk.
+fn record_with_output(
+    conn: &Connection,
+    command: &str,
+    directory: &str,
+    session_id: &str,
+    exit_code: i32,
+    output: &str,
+) -> anyhow::Result<()> {
+    // Immediate, so that a concurrent writer is waited for.
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let history_id = upsert_history_row(&tx, command, directory, session_id, exit_code)?;
+    store_output(&tx, history_id, output)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Extract the output of `command` from the lines of a pane buffer:
+/// the command line itself plus the `max_lines` lines after it (or,
+/// for `ALL`, everything up to the next prompt). Lines may still
+/// contain ANSI sequences; the result doesn't.
 ///
 /// Used by both `capture-tmux` (reads from a pipe-pane log
 /// file) and `capture-herdr` (reads from `herdr pane read`).
-fn extract_pane_output(
+fn extract_pane_output<S: AsRef<str>>(
     command: &str,
-    lines: &[String],
+    lines: &[S],
     max_lines: Option<usize>,
 ) -> anyhow::Result<String> {
-    let start = find_command_line(lines, command);
-    if let Some(start) = start {
-        let end = match max_lines {
-            Some(n) => (start + 1 + n).min(lines.len()),
-            None => next_prompt_boundary(lines, start + 1),
-        };
-        return Ok(lines[start..end].join("\n"));
+    // The callers rely on this `Err`: `extract_tmux_output` waits for
+    // the log to grow, `CaptureHerdr` captures the whole buffer.
+    let start = find_command_line(lines, command)
+        .ok_or_else(|| anyhow::anyhow!("command not found in pane output"))?;
+    let mut out = vec![strip_ansi(lines[start].as_ref())];
+    for line in lines[start + 1..].iter().take(max_lines.unwrap_or(usize::MAX)) {
+        let line = strip_ansi(line.as_ref());
+        if max_lines.is_none() && looks_like_prompt(&line) {
+            break;
+        }
+        out.push(line);
     }
-    // The command line isn't in the scrollback. The retry
-    // loop in `extract_tmux_output` depends on this `Err` to
-    // know it should re-read the file. The herdr
-    // `CaptureHerdr` handler catches this `Err` and falls back
-    // to capturing whatever IS in the pane buffer (since herdr
-    // has no retry mechanism — `pane read` is a one-shot
-    // snapshot, not a continuously-updated log file).
-    anyhow::bail!("command not found in pane output")
+    Ok(out.join("\n"))
 }
 
-/// ANSI escape sequences are stripped first so that colourised
-/// prompts do not interfere with the match.
+/// How long `capture-herdr` waits for `herdr pane read`. The command
+/// is recorded without output if herdr doesn't answer.
+const HERDR_CAPTURE_TIMEOUT_MS: u64 = 1500;
+
+/// How much of the end of a tmux log is searched. The log holds
+/// everything the pane ever printed and can grow without limit.
+const TMUX_LOG_TAIL: u64 = 16 * 1024 * 1024;
+
+/// The last `limit` bytes of `file`, and the file's size.
+fn read_tail(file: &std::path::Path, limit: u64) -> std::io::Result<(Vec<u8>, u64)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(file)?;
+    let len = f.metadata()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(limit)))?;
+    let mut buf = Vec::new();
+    f.take(limit).read_to_end(&mut buf)?;
+    Ok((buf, len))
+}
+
+/// Extract the output of `command` from a tmux pipe-pane log.
+///
+/// tmux writes the log through a separate process, so it can lag
+/// behind the prompt hook that calls this. If the command isn't there
+/// yet, wait briefly for the log to grow and look again.
 fn extract_tmux_output(
     command: &str,
     file: &std::path::Path,
     max_lines: Option<usize>,
 ) -> anyhow::Result<String> {
-    use std::fs;
-    use std::thread::sleep;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    const MAX_ATTEMPTS: u32 = 10;
-    const RETRY_DELAY: Duration = Duration::from_millis(50);
+    const MAX_WAIT: Duration = Duration::from_millis(200);
+    const POLL: Duration = Duration::from_millis(10);
 
-    for attempt in 1..=MAX_ATTEMPTS {
-        if let Ok(contents) = fs::read_to_string(file) {
-            // Try the exact OSC-133 boundary FIRST, on the RAW
-            // (pre-strip) content — stripping ANSI first would
-            // already have destroyed the markers, since `strip_ansi`
-            // discards every OSC sequence unconditionally. Re-tried
-            // on every attempt for the same reason the heuristic
-            // path below is: the pipe-pane write can lag either way.
+    let start = Instant::now();
+    let mut searched_len = None;
+    loop {
+        let len = std::fs::metadata(file).map(|m| m.len()).ok();
+        if len.is_some() && len != searched_len
+            && let Ok((tail, len)) = read_tail(file, TMUX_LOG_TAIL)
+        {
+            searched_len = Some(len);
+            // Lossy: programs print invalid UTF-8, and the tail may
+            // start inside a character.
+            let contents = String::from_utf8_lossy(&tail);
+            // Try the exact OSC-133 boundary first, on the raw
+            // content: `strip_ansi` removes the markers.
             if let Some(output) = extract_pane_output_via_osc133(&contents, max_lines) {
                 return Ok(output);
             }
-            // Strip ANSI and C0 control characters from each line
-            // individually so that newline characters (which are
-            // valid line separators) survive the cleaning step.
-            let lines: Vec<String> = contents.lines().map(strip_ansi).collect();
-
+            let lines: Vec<&str> = before_last_prompt(&contents).lines().collect();
             if let Ok(output) = extract_pane_output(command, &lines, max_lines) {
                 return Ok(output);
             }
         }
-        if attempt < MAX_ATTEMPTS {
-            sleep(RETRY_DELAY);
+        if start.elapsed() >= MAX_WAIT {
+            anyhow::bail!("command not found in tmux log");
         }
+        std::thread::sleep(POLL);
     }
-    anyhow::bail!(
-        "command not found in tmux log after {} attempts",
-        MAX_ATTEMPTS
-    )
 }
 
 /// Locate the line in `lines` (scanning from the end) that best
 /// represents the execution of `command`. Returns the index of that
 /// line. Prefers lines where the command text appears at the end
-/// (prompt+command lines); falls back to a substring match.
-fn find_command_line(lines: &[String], command: &str) -> Option<usize> {
-    if let Some((i, _)) = lines
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(_, l)| l.trim_end().ends_with(command))
-    {
-        return Some(i);
-    }
-    if let Some((i, _)) = lines
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(_, l)| l.contains(command))
-    {
-        return Some(i);
-    }
-    None
-}
-
-/// Return the first index at or after `from` that looks like a shell
-/// prompt. Used to cap unbounded capture (`ALL`) at the next prompt
-/// rather than bleeding into the next command.
-fn next_prompt_boundary(lines: &[String], from: usize) -> usize {
-    for (i, line) in lines.iter().enumerate().skip(from) {
-        let trimmed = line.trim_end();
-        // Common prompt suffixes: `$ `, `# `, `% `, `❯ `, `> `, `]`.
-        // We require the line to be relatively short and end with
-        // one of these markers to avoid mistaking regular output for
-        // a prompt.
-        //
-        // We check against the ORIGINAL line (not `trim_end`'d)
-        // because the prompt markers end with a trailing space,
-        // which `trim_end()` would strip — turning `$ ` into `$`,
-        // which would then fail the `ends_with("$ ")` check.
-        // The `trim_end` is used only for the `len()` check so
-        // trailing whitespace doesn't inflate the length.
-        if trimmed.len() < 200
-            && (line.ends_with("$ ")
-                || line.ends_with("# ")
-                || line.ends_with("% ")
-                || line.ends_with("> ")
-                || line.ends_with("\u{276f} ")
-                || line.ends_with("] "))
-        {
-            return i;
+/// (prompt+command lines, like `$ ls -la`); falls back to the last
+/// line containing it. Strips ANSI as it goes, so finding a recent
+/// command doesn't mean cleaning the whole buffer.
+fn find_command_line<S: AsRef<str>>(lines: &[S], command: &str) -> Option<usize> {
+    let mut containing = None;
+    for (i, line) in lines.iter().enumerate().rev() {
+        let line = strip_ansi(line.as_ref());
+        if line.trim_end().ends_with(command) {
+            return Some(i);
+        }
+        if containing.is_none() && line.contains(command) {
+            containing = Some(i);
         }
     }
-    lines.len()
+    containing
+}
+
+/// Whether a (clean) line looks like a shell prompt. Used to end an
+/// unbounded capture (`ALL`) at the next prompt rather than bleeding
+/// into the next command.
+///
+/// Common prompt suffixes, on a relatively short line so regular
+/// output isn't mistaken for a prompt. The suffixes include a trailing
+/// space, so they are checked on the untrimmed line.
+fn looks_like_prompt(line: &str) -> bool {
+    line.trim_end().len() < 200
+        && ["$ ", "# ", "% ", "> ", "\u{276f} ", "] "].iter().any(|p| line.ends_with(p))
 }
 
 /// One OSC 133 shell-integration marker found while scanning raw pane
@@ -5508,10 +5501,15 @@ struct Osc133Boundary {
 /// mean the caller should fall back to `extract_pane_output`'s
 /// existing text heuristic, unchanged.
 fn find_osc133_boundary(raw: &str) -> Option<Osc133Boundary> {
-    let markers = scan_osc133_markers(raw);
-    let start_i = markers.iter().rposition(|(_, m, _)| matches!(m, Osc133Marker::CommandStart))?;
-    let (start_pos, _, _) = markers[start_i];
-    let (end_pos, end_marker, _) = markers[start_i + 1..]
+    // Find the last `C` from the end: the log can hold many megabytes
+    // of older commands.
+    const START: &str = "\x1b]133;C";
+    let start_pos = raw
+        .rmatch_indices(START)
+        .map(|(pos, _)| pos)
+        .find(|pos| raw[pos + START.len()..].starts_with(['\x07', '\x1b']))?;
+    let markers = scan_osc133_markers(&raw[start_pos..]);
+    let (end_pos, end_marker, _) = markers
         .iter()
         .find(|(_, m, _)| matches!(m, Osc133Marker::CommandEnd(_)))?;
     let exit_code = match end_marker {
@@ -5532,26 +5530,22 @@ fn find_osc133_boundary(raw: &str) -> Option<Osc133Boundary> {
         .unwrap_or(0);
     Some(Osc133Boundary {
         command_line_start,
-        output_end: *end_pos,
+        output_end: start_pos + *end_pos,
         exit_code,
     })
 }
 
-/// Cap already-exact `s` at `max_lines` lines, matching
-/// `extract_pane_output`'s `Some(n) => start + 1 + n` semantics (the
-/// command line itself, plus up to `n` following lines). `None`
-/// (the config's `ALL`) returns `s` unchanged — an OSC-133 end
-/// boundary is already exact and needs no further capping.
-fn cap_osc133_lines(s: &str, max_lines: Option<usize>) -> String {
-    match max_lines {
-        Some(n) => s.lines().take(n + 1).collect::<Vec<_>>().join("\n"),
-        None => s.to_string(),
-    }
+/// The part of `raw` before the prompt that is currently displayed,
+/// i.e. up to the last OSC 133 `D` marker (all of it without markers).
+/// The prompt hook doesn't wait for the capture, so the next prompt
+/// may already be in the pane buffer.
+fn before_last_prompt(raw: &str) -> &str {
+    raw.rfind("\x1b]133;D").map_or(raw, |end| &raw[..end])
 }
 
 /// Try exact OSC-133 boundary extraction on RAW (pre-`strip_ansi`)
 /// pane content — an unambiguous replacement for `extract_pane_output`
-/// plus `find_command_line`/`next_prompt_boundary`'s text heuristics
+/// plus `find_command_line`/`looks_like_prompt`'s text heuristics
 /// when the marker pair is present. `strip_ansi` is applied to the
 /// EXTRACTED SLICE ONLY (cleaning up the command's own internal color
 /// codes, and incidentally the marker bytes themselves — see
@@ -5568,8 +5562,11 @@ fn extract_pane_output_via_osc133(raw: &str, max_lines: Option<usize>) -> Option
     // already uses via `contents.lines().map(strip_ansi)`) keeps the
     // real line breaks while still stripping color codes/marker bytes
     // within each line.
-    let cleaned: String = slice.lines().map(strip_ansi).collect::<Vec<_>>().join("\n");
-    Some(cap_osc133_lines(&cleaned, max_lines))
+    //
+    // The limit counts the lines after the command line, like
+    // `extract_pane_output`. `None` (`ALL`) keeps everything.
+    let limit = max_lines.map_or(usize::MAX, |n| n.saturating_add(1));
+    Some(slice.lines().take(limit).map(strip_ansi).collect::<Vec<_>>().join("\n"))
 }
 
 /// Strip ANSI escape sequences and control characters from a
@@ -10161,8 +10158,7 @@ fn run_command(args: Args) -> anyhow::Result<()> {
             let pwd = crate::util::current_directory_for_storage();
             let session_id =
                 env::var("SMART_HISTORY_SESSION").unwrap_or_else(|_| "default".to_string());
-            let history_id = upsert_history_row(&conn, &command_str, &pwd, &session_id, exit_code)?;
-            store_output(&conn, history_id, &output)?;
+            record_with_output(&conn, &command_str, &pwd, &session_id, exit_code, &output)?;
         }
         Commands::CaptureTmux {
             command,
@@ -10189,8 +10185,7 @@ fn run_command(args: Args) -> anyhow::Result<()> {
             let session_id =
                 env::var("SMART_HISTORY_SESSION").unwrap_or_else(|_| "default".to_string());
             track_project_for_pwd(&conn, &cfg, &pwd)?;
-            let history_id = upsert_history_row(&conn, &command, &pwd, &session_id, exit_code)?;
-            store_output(&conn, history_id, &output)?;
+            record_with_output(&conn, &command, &pwd, &session_id, exit_code, &output)?;
         }
         Commands::CaptureHerdr { command, exit_code } => {
             // Read the herdr pane scrollback via
@@ -10226,8 +10221,9 @@ fn run_command(args: Args) -> anyhow::Result<()> {
                     Some(n) => n + 50, // 50 extra lines for prompt+context
                     None => 500,       // broad request for unlimited capture
                 };
-                let pane_output = std::process::Command::new("herdr")
-                    .args([
+                let pane_output = crate::multiplexer::run_bounded(
+                    "herdr",
+                    &[
                         "pane",
                         "read",
                         &pane_id,
@@ -10236,13 +10232,12 @@ fn run_command(args: Args) -> anyhow::Result<()> {
                         "recent-unwrapped",
                         "--lines",
                         &read_lines.to_string(),
-                    ])
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::null())
-                    .output();
+                    ],
+                    HERDR_CAPTURE_TIMEOUT_MS,
+                );
                 match pane_output {
-                    Ok(o) if !o.stdout.is_empty() => {
-                        let text = String::from_utf8_lossy(&o.stdout);
+                    Some(stdout) if !stdout.is_empty() => {
+                        let text = String::from_utf8_lossy(&stdout);
                         // Try the exact OSC-133 boundary first, on the
                         // RAW (pre-strip) text — same rationale as
                         // `extract_tmux_output`. `herdr pane read
@@ -10251,7 +10246,8 @@ fn run_command(args: Args) -> anyhow::Result<()> {
                         if let Some(output) = extract_pane_output_via_osc133(&text, max) {
                             output
                         } else {
-                            let lines: Vec<String> = text.lines().map(strip_ansi).collect();
+                            let lines: Vec<String> =
+                                before_last_prompt(&text).lines().map(strip_ansi).collect();
                             extract_pane_output(&command, &lines, max).unwrap_or_else(|_| {
                                 // Command line scrolled off the
                                 // top of the pane buffer (common
@@ -10294,8 +10290,7 @@ fn run_command(args: Args) -> anyhow::Result<()> {
             let session_id =
                 env::var("SMART_HISTORY_SESSION").unwrap_or_else(|_| "default".to_string());
             track_project_for_pwd(&conn, &cfg, &pwd)?;
-            let history_id = upsert_history_row(&conn, &command, &pwd, &session_id, exit_code)?;
-            store_output(&conn, history_id, &output)?;
+            record_with_output(&conn, &command, &pwd, &session_id, exit_code, &output)?;
         }
         Commands::Rex { action } => {
             let result = match action {

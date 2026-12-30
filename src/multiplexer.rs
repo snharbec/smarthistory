@@ -1129,7 +1129,7 @@ fn tmux_run(args: &[&str]) -> Option<Vec<u8>> {
 /// Run `program args...`, collecting stdout, killing it after
 /// `timeout_ms`. `None` on spawn failure or timeout. Shared by the
 /// tmux and Rex backends.
-fn run_bounded(program: &str, args: &[&str], timeout_ms: u64) -> Option<Vec<u8>> {
+pub(crate) fn run_bounded(program: &str, args: &[&str], timeout_ms: u64) -> Option<Vec<u8>> {
     run_bounded_without(program, args, timeout_ms, &[])
 }
 

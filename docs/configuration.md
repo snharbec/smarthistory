@@ -241,7 +241,8 @@ so this is additionally useful even outside smarthistory's own capture.
 Read once per shell session (not per command — no per-command subprocess
 cost). When `off`, or in any session that hasn't re-sourced `init.zsh` since
 upgrading, output capture silently falls back to the previous text-heuristic
-behavior — nothing else changes.
+behavior. With `off`, the prompt also waits for the capture, which could
+otherwise pick up the next prompt.
 
 ```ini
 shellintegration.osc133=on    # default
