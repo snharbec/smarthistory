@@ -144,7 +144,7 @@
     }
 
     #[test]
-    fn ensure_history_performance_indexes_creates_all_three() {
+    fn ensure_history_performance_indexes_creates_all() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute(
             "CREATE TABLE history (
@@ -165,6 +165,7 @@
         assert!(index_exists(&conn, "idx_history_timestamp"));
         assert!(index_exists(&conn, "idx_history_session_ts"));
         assert!(index_exists(&conn, "idx_history_directory_ts"));
+        assert!(index_exists(&conn, "idx_history_command_nocase"));
     }
 
     /// The actual regression this guards against: at the time these
@@ -174,7 +175,7 @@
     /// and only knows to recreate `idx_history_dedup`. Calling
     /// `ensure_history_performance_indexes` AFTER that migration —
     /// exactly the order `init_db` uses — must still leave all
-    /// three indexes in place on the rebuilt table.
+    /// the indexes in place on the rebuilt table.
     #[test]
     fn history_performance_indexes_survive_comment_column_migration() {
         let conn = Connection::open_in_memory().unwrap();
@@ -203,6 +204,45 @@
         assert!(index_exists(&conn, "idx_history_timestamp"));
         assert!(index_exists(&conn, "idx_history_session_ts"));
         assert!(index_exists(&conn, "idx_history_directory_ts"));
+        assert!(index_exists(&conn, "idx_history_command_nocase"));
+    }
+
+    /// `search --prefix` must be able to seek the NOCASE index (bound
+    /// pattern, `ESCAPE` clause and all), and the unary `+` it adds for
+    /// common prefixes must keep it off again.
+    #[test]
+    fn prefix_search_uses_the_command_index_unless_told_not_to() {
+        let conn = search_test_db();
+        ensure_history_performance_indexes(&conn).unwrap();
+        let (clause, params) = build_search_where_clause(Some("git"), None, false, None, true);
+        let plan = |clause: &str| -> String {
+            let mut sql = format!("EXPLAIN QUERY PLAN SELECT h.command{clause}");
+            append_order_and_limit(&mut sql, 5);
+            let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
+            let mut stmt = conn.prepare(&sql).unwrap();
+            let rows = stmt.query_map(&refs[..], |r| r.get::<_, String>(3)).unwrap();
+            rows.map(Result::unwrap).collect::<Vec<_>>().join("\n")
+        };
+        assert!(plan(&clause).contains("idx_history_command_nocase (command>"), "{}", plan(&clause));
+        let walk = plan(&clause.replace("h.command LIKE", "+h.command LIKE"));
+        assert!(walk.contains("idx_history_timestamp"), "{walk}");
+    }
+
+    #[test]
+    fn is_common_command_prefix_counts_matches_ignoring_case() {
+        let conn = search_test_db();
+        for i in 0..1000 {
+            conn.execute(
+                "INSERT INTO history (command, directory, session_id, timestamp) VALUES (?1, '/', 's', ?2)",
+                params![format!("Git {i}"), i],
+            )
+            .unwrap();
+        }
+        assert!(is_common_command_prefix(&conn, "git").unwrap());
+        assert!(!is_common_command_prefix(&conn, "git 1").unwrap());
+        // LIKE wildcards in the typed text are literal.
+        assert!(!is_common_command_prefix(&conn, "g%").unwrap());
+        assert!(!is_common_command_prefix(&conn, "g_t").unwrap());
     }
 
     /// Build the minimal schema `build_search_where_clause`'s SQL

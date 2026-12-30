@@ -7184,7 +7184,32 @@ fn ensure_history_performance_indexes(conn: &Connection) -> anyhow::Result<()> {
          ON history (directory, timestamp DESC)",
         [],
     )?;
+    // For `search --prefix`, i.e. the zsh dropdown on every key: `LIKE`
+    // ignores case, so only a NOCASE index can serve it.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_history_command_nocase
+         ON history (command COLLATE NOCASE, timestamp DESC)",
+        [],
+    )?;
     Ok(())
+}
+
+/// Whether so many commands start with `prefix` that walking the history
+/// newest-first finds a screenful sooner than collecting every match
+/// from `idx_history_command_nocase` and sorting them.
+///
+/// Neither order suits both cases: a rare prefix makes the walk read the
+/// whole table, a common one (`g`, `git`) makes the index read thousands
+/// of rows to show a few. SQLite can't tell them apart without
+/// statistics, so count, but only up to the limit.
+fn is_common_command_prefix(conn: &Connection, prefix: &str) -> rusqlite::Result<bool> {
+    const COMMON: i64 = 1000;
+    conn.query_row(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM history \
+         WHERE command LIKE ?1 ESCAPE '\\' LIMIT ?2)",
+        params![format!("{}%", escape_like(prefix)), COMMON],
+        |row| Ok(row.get::<_, i64>(0)? >= COMMON),
+    )
 }
 
 /// Longest-`dir`-prefix match: which configured project's directory
@@ -9690,13 +9715,20 @@ fn run_command(args: Args) -> anyhow::Result<()> {
             let directory_canonical = directory
                 .as_deref()
                 .map(crate::util::canonicalize_directory);
-            let (where_clause, params) = build_search_where_clause(
+            let (mut where_clause, params) = build_search_where_clause(
                 query_ref,
                 directory_canonical,
                 session,
                 exit_code.as_deref(),
                 prefix,
             );
+            // A unary `+` keeps SQLite off the command index.
+            if prefix
+                && let Some(q) = query_ref
+                && is_common_command_prefix(&conn, q)?
+            {
+                where_clause = where_clause.replace("h.command LIKE", "+h.command LIKE");
+            }
             sql.push_str(&where_clause);
 
             append_order_and_limit(&mut sql, limit.unwrap_or(100));

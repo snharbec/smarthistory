@@ -37601,3 +37601,82 @@ fn worktree_rows_draw_their_marks() {
     assert!(lines[1].contains("   wt-idle"), "{lines:?}");
     assert!(lines[2].contains(" + wt-new"), "{lines:?}");
 }
+
+/// `run_loop` repaints for input, results and visible changes, but
+/// neither once per queued key nor ten times a second while idle.
+#[test]
+fn frame_pacer_paints_changes_and_skips_the_rest() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let mut pacer = FramePacer::new(start);
+    assert!(pacer.should_draw(at(0), true, false), "the first frame is never skipped");
+    pacer.drawn(at(0));
+
+    // Queued input: at most one frame per 50 ms, and always one after it.
+    pacer.input(at(1));
+    assert!(!pacer.should_draw(at(2), true, false));
+    assert!(pacer.should_draw(at(50), true, false));
+    assert!(pacer.should_draw(at(2), false, false));
+    pacer.drawn(at(2));
+
+    // Still active: every pass, so debounced changes show up at once.
+    assert!(pacer.should_draw(at(1500), false, false));
+    pacer.drawn(at(2100));
+
+    // Idle: once a second, unless something changed or is running.
+    assert!(!pacer.should_draw(at(2200), false, false));
+    assert!(pacer.should_draw(at(2200), false, true));
+    assert!(pacer.should_draw(at(3100), false, false));
+    pacer.changed = true;
+    assert!(pacer.should_draw(at(2200), false, false));
+}
+
+/// The overlay's page is what fits between its borders. Counting the
+/// borders too left the last two lines out of reach.
+#[test]
+fn output_view_scrolls_to_the_last_line() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut app = directories_test_app(&[]);
+    let text: Vec<String> = (1..=50).map(|i| format!("line-{i}-end")).collect();
+    app.output_view = Some(OutputView { text: text.join("\n"), scroll: 0 });
+    let end = KeyEvent::new(KeyCode::End, KeyModifiers::NONE);
+    handle_output_view_key(&mut app, end, overlay_page_size(12));
+    let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+    terminal.draw(|f| render::ui(f, &mut app)).unwrap();
+    let screen: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+    assert!(screen.contains("line-41-end") && screen.contains("line-50-end"), "{screen}");
+    assert_eq!(overlay_page_size(1), 1);
+}
+
+/// Pasted text is searched once, not once per character, and the rows
+/// then match the whole query.
+#[test]
+fn queued_text_defers_the_search_until_it_is_run() {
+    let mut app = global_test_app(&[("abc one", 1), ("abd two", 2), ("xyz", 3)]);
+    app.query.clear();
+    app.query_cursor = 0;
+    app.query_touched = true;
+    app.refresh();
+    let commands = |app: &App| app.rows.iter().map(|r| r.command.clone()).collect::<Vec<_>>();
+    let before = commands(&app);
+    assert_eq!(before.len(), 3);
+    app.more_input_queued = true;
+    for c in "abc".chars() {
+        assert!(is_query_text_key(&app, &KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
+        app.push_char(c);
+    }
+    assert!(app.search_deferred);
+    assert_eq!(commands(&app), before, "no search while more text is queued");
+    app.more_input_queued = false;
+    app.run_deferred_search();
+    assert!(!app.search_deferred);
+    assert_eq!(commands(&app), ["abc one"]);
+
+    // The panes view keeps searching per key, for its shortcuts.
+    app.query = app.query_prefixes.panes.to_string();
+    app.query_cursor = 1;
+    app.more_input_queued = true;
+    app.push_char('x');
+    assert!(!app.search_deferred);
+}
