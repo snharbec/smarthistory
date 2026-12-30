@@ -6055,6 +6055,28 @@ fn llm_preview_for_an_edited_description_is_dropped() {
     assert!(!app.llm_in_flight);
 }
 
+/// Esc leaves the TUI although an automatic suggestion is on its way.
+/// Only a request the user made is worth a key of its own.
+#[test]
+fn cancel_ignores_an_automatic_llm_suggestion() {
+    let mut app = llm_app_answering("=list", "");
+    let _tx = llm_preview_in_flight(&mut app, "list");
+    let cancelled = app.llm_request.as_ref().unwrap().cancelled.clone();
+    assert!(super::dispatch_action(&mut app, Action::Cancel), "leaves the TUI");
+    assert!(cancelled.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(app.llm_request.is_none() && !app.llm_in_flight);
+    assert!(app.status_message.is_none());
+
+    // Enter took the suggestion over: now it is the user's request.
+    let mut app = llm_app_answering("=list", "");
+    let _tx = llm_preview_in_flight(&mut app, "list");
+    app.llm_request.as_mut().unwrap().request_type =
+        LlmRequestType::Generate { description: "list".to_string() };
+    assert!(!super::dispatch_action(&mut app, Action::Cancel), "stays");
+    assert!(app.llm_request.is_none());
+    assert!(app.status_message.is_some());
+}
+
 /// A failed suggestion stays silent and isn't retried until the
 /// text changes.
 #[test]
@@ -6117,7 +6139,7 @@ fn cancelling_a_pending_llm_preview_does_not_ask_again() {
     let mut app = llm_app_answering("=list", "ls");
     app.llm_touch();
     let _tx = llm_preview_in_flight(&mut app, "list");
-    assert!(!dispatch_action(&mut app, Action::Cancel));
+    dispatch_action(&mut app, Action::Cancel);
     assert!(!app.llm_in_flight);
     app.llm_maybe_autocall();
     assert!(app.llm_preview.is_none());

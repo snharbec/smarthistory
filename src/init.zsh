@@ -125,12 +125,16 @@ _smarthistory_server_receive() {
 # command line, without making the prompt wait for the disk (or, for
 # `capture-*`, for the pane's output). The server finishes it even if
 # this shell exits. Without a server it runs right here.
+# What `capture-*` complains about is dropped, like it is without a server.
 _smarthistory_record_fd=0
+_smarthistory_record_quiet=0
 _smarthistory_record_error=
 _smarthistory_record() {
     _smarthistory_record_wait
     if _smarthistory_server_send "$@"; then
         _smarthistory_record_fd=$_smarthistory_server_fd
+        _smarthistory_record_quiet=0
+        [[ "$1" == capture-* ]] && _smarthistory_record_quiet=1
     elif (( ! _smarthistory_server_sent )); then
         command smarthistory "$@"
     fi
@@ -144,7 +148,7 @@ _smarthistory_record_wait() {
     _smarthistory_record_fd=0
     _smarthistory_server_err=
     _smarthistory_server_receive $fd 2
-    _smarthistory_record_error+=$_smarthistory_server_err
+    (( _smarthistory_record_quiet )) || _smarthistory_record_error+=$_smarthistory_server_err
     return 0
 }
 # `_smarthistory_run <args...>` — drop-in for `smarthistory <args...>`
@@ -1922,6 +1926,8 @@ _smarthistory_list_paint() {
     # Position: in the whole walk for the history and prediction boxes,
     # whose candidates are only the few rows around the selection.
     local count=$n title="History (${_smarthistory_mode})"
+    # An array even for one word, or `[1]` would be its first letter.
+    local -a words=(${(z)LBUFFER})
     (( sel >= 0 )) && count="$(( sel + 1 ))/$n"
     case "$_smarthistory_dropdown_active_kind" in
         history)
@@ -1929,7 +1935,7 @@ _smarthistory_list_paint() {
             (( _smarthistory_partial )) && count+="+"
             ;;
         search)
-            [[ -n "${_smarthistory_dropdown_kinds[-1]:-}" ]] && title=${${(z)LBUFFER}[1]}
+            [[ -n "${_smarthistory_dropdown_kinds[-1]:-}" ]] && title=${words[1]}
             ;;
         predict)
             title="Next"
@@ -4346,7 +4352,8 @@ _smarthistory_autosuggest_render() {
         sess)   _sm_args+=(--session) ;;
         dir)    _sm_args+=(--directory "$PWD") ;;
     esac
-    _smarthistory_capture search "${_sm_args[@]}"
+    # Runs on every key, so a server that hangs must not hold it up.
+    _smarthistory_server_nowait=1 _smarthistory_capture search "${_sm_args[@]}"
     _sm_lines=("${(f)REPLY}")
     _smarthistory_autosuggest_pick "${_sm_lines[@]}" || return
     _smarthistory_autosuggest_text=$REPLY

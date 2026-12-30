@@ -41,8 +41,9 @@ doesn't help — the request fires the moment you've paused for 1s.
 
 Unlike other modes, the cursor in LLM mode is freely positionable. `Left` /
 `Right` move the cursor character by character; insert lands at the cursor (not
-just the end). The escape key (`Ctrl-C` / `Esc`) cancels the request without
-leaving the TUI.
+just the end). After `Enter`, the escape key (`Ctrl-C` / `Esc`) cancels the
+request without leaving the TUI. An automatic suggestion that is still on its way
+doesn't hold it up: the key leaves the TUI as usual.
 
 ## Configuration
 

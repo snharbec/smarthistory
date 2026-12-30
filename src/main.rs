@@ -5475,23 +5475,41 @@ fn read_tail(file: &std::path::Path, limit: u64) -> std::io::Result<(Vec<u8>, u6
     Ok((buf, len))
 }
 
+/// How long a capture waits for output that isn't there yet, and how
+/// often it looks.
+const CAPTURE_MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+const CAPTURE_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Read a pane until the end of `command` is there, or
+/// `CAPTURE_MAX_WAIT` is over.
+fn read_finished(command: &str, mut read: impl FnMut() -> Option<String>) -> Option<String> {
+    let start = std::time::Instant::now();
+    let mut text = read()?;
+    while unfinished_run(&text, command).is_some() && start.elapsed() < CAPTURE_MAX_WAIT {
+        std::thread::sleep(CAPTURE_POLL);
+        match read() {
+            Some(newer) => text = newer,
+            None => break,
+        }
+    }
+    Some(text)
+}
+
 /// Extract the output of `command` from a tmux pipe-pane log.
 ///
 /// tmux writes the log through a separate process, so it can lag
-/// behind the prompt hook that calls this. If the command isn't there
-/// yet, wait briefly for the log to grow and look again.
+/// behind the prompt hook that calls this. If the command or the end of
+/// its output isn't there yet, wait briefly for the log to grow and look
+/// again.
 fn extract_tmux_output(
     command: &str,
     file: &std::path::Path,
     max_lines: Option<usize>,
 ) -> anyhow::Result<String> {
-    use std::time::{Duration, Instant};
-
-    const MAX_WAIT: Duration = Duration::from_millis(200);
-    const POLL: Duration = Duration::from_millis(10);
-
-    let start = Instant::now();
+    let start = std::time::Instant::now();
     let mut searched_len = None;
+    // What there is of the command while its end is missing.
+    let mut unfinished = None;
     loop {
         let len = std::fs::metadata(file).map(|m| m.len()).ok();
         if len.is_some() && len != searched_len
@@ -5506,15 +5524,19 @@ fn extract_tmux_output(
             if let Some(output) = extract_pane_output_via_osc133(&contents, max_lines) {
                 return Ok(output);
             }
-            let lines: Vec<&str> = before_last_prompt(&contents).lines().collect();
-            if let Ok(output) = extract_pane_output(command, &lines, max_lines) {
-                return Ok(output);
+            unfinished = unfinished_run(&contents, command).map(|raw| clean_output(raw, max_lines));
+            // Searching for the text would find an older run of it.
+            if unfinished.is_none() {
+                let lines: Vec<&str> = searchable(&contents).lines().collect();
+                if let Ok(output) = extract_pane_output(command, &lines, max_lines) {
+                    return Ok(output);
+                }
             }
         }
-        if start.elapsed() >= MAX_WAIT {
-            anyhow::bail!("command not found in tmux log");
+        if start.elapsed() >= CAPTURE_MAX_WAIT {
+            return unfinished.ok_or_else(|| anyhow::anyhow!("command not found in tmux log"));
         }
-        std::thread::sleep(POLL);
+        std::thread::sleep(CAPTURE_POLL);
     }
 }
 
@@ -5656,16 +5678,10 @@ struct Osc133Boundary {
 /// "open" — shouldn't normally happen, since `capture-tmux`/
 /// `capture-herdr` only run after `precmd` has already written `D`,
 /// but defended against e.g. a pane killed mid-command). Both cases
-/// mean the caller should fall back to `extract_pane_output`'s
-/// existing text heuristic, unchanged.
+/// mean the caller has to do without: with [`unfinished_run`] in the
+/// second case, with `extract_pane_output`'s text heuristic in the first.
 fn find_osc133_boundary(raw: &str) -> Option<Osc133Boundary> {
-    // Find the last `C` from the end: the log can hold many megabytes
-    // of older commands.
-    const START: &str = "\x1b]133;C";
-    let start_pos = raw
-        .rmatch_indices(START)
-        .map(|(pos, _)| pos)
-        .find(|pos| raw[pos + START.len()..].starts_with(['\x07', '\x1b']))?;
+    let start_pos = last_command_start(raw)?;
     let markers = scan_osc133_markers(&raw[start_pos..]);
     let (end_pos, end_marker, _) = markers
         .iter()
@@ -5674,23 +5690,56 @@ fn find_osc133_boundary(raw: &str) -> Option<Osc133Boundary> {
         Osc133Marker::CommandEnd(code) => *code,
         Osc133Marker::CommandStart => None,
     };
-    // `raw[..start_pos]` typically ENDS in the newline that already
-    // terminated "$ command" before preexec ran and printed `C` right
-    // after it — so the marker starts its OWN (otherwise-empty) line.
-    // Trim that one trailing newline first so the search below lands
-    // on the START of the "$ command" line, not back at the marker
-    // itself (which `rfind` would otherwise immediately re-find, since
-    // it's the same newline).
-    let command_line_start = raw[..start_pos]
-        .trim_end_matches('\n')
-        .rfind('\n')
-        .map(|p| p + 1)
-        .unwrap_or(0);
     Some(Osc133Boundary {
-        command_line_start,
+        command_line_start: command_line_start(raw, start_pos),
         output_end: start_pos + *end_pos,
         exit_code,
     })
+}
+
+/// Where the last `C` marker is. Searched from the end: the log can hold
+/// many megabytes of older commands.
+fn last_command_start(raw: &str) -> Option<usize> {
+    const START: &str = "\x1b]133;C";
+    raw.rmatch_indices(START)
+        .map(|(pos, _)| pos)
+        .find(|pos| raw[pos + START.len()..].starts_with(['\x07', '\x1b']))
+}
+
+/// Where the line of the command starts whose `C` marker is at `start_pos`.
+///
+/// `raw[..start_pos]` typically ENDS in the newline that already
+/// terminated "$ command" before preexec ran and printed `C` right
+/// after it — so the marker starts its OWN (otherwise-empty) line.
+/// Trim that one trailing newline first so the search below lands
+/// on the START of the "$ command" line, not back at the marker
+/// itself (which `rfind` would otherwise immediately re-find, since
+/// it's the same newline).
+fn command_line_start(raw: &str, start_pos: usize) -> usize {
+    raw[..start_pos].trim_end_matches('\n').rfind('\n').map_or(0, |p| p + 1)
+}
+
+/// The last command and what there is of its output, if the `D` marker
+/// after it is missing. Captures run after the shell has printed that, so
+/// then the pane's content is still on its way.
+fn unfinished_command(raw: &str) -> Option<&str> {
+    let start_pos = last_command_start(raw)?;
+    let ended = scan_osc133_markers(&raw[start_pos..])
+        .iter()
+        .any(|(_, marker, _)| matches!(marker, Osc133Marker::CommandEnd(_)));
+    (!ended).then(|| &raw[command_line_start(raw, start_pos)..])
+}
+
+/// [`unfinished_command`] if it is a run of `command`. It isn't in a shell
+/// without markers that was started from one with them: there, the last
+/// one is the command that started the shell.
+fn unfinished_run<'a>(raw: &'a str, command: &str) -> Option<&'a str> {
+    unfinished_command(raw).filter(|run| run.lines().next().is_some_and(|l| strip_ansi(l).contains(command)))
+}
+
+/// Where to search for the text of a command that has no markers.
+fn searchable(raw: &str) -> &str {
+    unfinished_command(raw).unwrap_or_else(|| before_last_prompt(raw))
 }
 
 /// The part of `raw` before the prompt that is currently displayed,
@@ -5714,6 +5763,11 @@ fn before_last_prompt(raw: &str) -> &str {
 fn extract_pane_output_via_osc133(raw: &str, max_lines: Option<usize>) -> Option<String> {
     let boundary = find_osc133_boundary(raw)?;
     let slice = raw.get(boundary.command_line_start..boundary.output_end)?;
+    Some(clean_output(slice, max_lines))
+}
+
+/// A command line and its raw output as they are stored.
+fn clean_output(raw: &str, max_lines: Option<usize>) -> String {
     // `strip_ansi` treats ALL C0 control characters (0x00-0x1f) as
     // noise to discard — including `\n` (0x0a) itself. Cleaning
     // line-by-line and rejoining (same convention `extract_tmux_output`
@@ -5724,7 +5778,7 @@ fn extract_pane_output_via_osc133(raw: &str, max_lines: Option<usize>) -> Option
     // The limit counts the lines after the command line, like
     // `extract_pane_output`. `None` (`ALL`) keeps everything.
     let limit = max_lines.map_or(usize::MAX, |n| n.saturating_add(1));
-    Some(slice.lines().take(limit).map(strip_ansi).collect::<Vec<_>>().join("\n"))
+    raw.lines().take(limit).map(strip_ansi).collect::<Vec<_>>().join("\n")
 }
 
 /// Strip ANSI escape sequences and control characters from a
@@ -10432,23 +10486,26 @@ fn run_command(args: Args) -> anyhow::Result<()> {
                     Some(n) => n + 50, // 50 extra lines for prompt+context
                     None => 500,       // broad request for unlimited capture
                 };
-                let pane_output = crate::multiplexer::run_bounded(
-                    "herdr",
-                    &[
-                        "pane",
-                        "read",
-                        &pane_id,
-                        "--ansi",
-                        "--source",
-                        "recent-unwrapped",
-                        "--lines",
-                        &read_lines.to_string(),
-                    ],
-                    HERDR_CAPTURE_TIMEOUT_MS,
-                );
+                let read_lines = read_lines.to_string();
+                let pane_output = read_finished(&command, || {
+                    crate::multiplexer::run_bounded(
+                        "herdr",
+                        &[
+                            "pane",
+                            "read",
+                            &pane_id,
+                            "--ansi",
+                            "--source",
+                            "recent-unwrapped",
+                            "--lines",
+                            &read_lines,
+                        ],
+                        HERDR_CAPTURE_TIMEOUT_MS,
+                    )
+                    .map(|stdout| String::from_utf8_lossy(&stdout).into_owned())
+                });
                 match pane_output {
-                    Some(stdout) if !stdout.is_empty() => {
-                        let text = String::from_utf8_lossy(&stdout);
+                    Some(text) if !text.is_empty() => {
                         // Try the exact OSC-133 boundary first, on the
                         // RAW (pre-strip) text — same rationale as
                         // `extract_tmux_output`. `herdr pane read
@@ -10456,9 +10513,11 @@ fn run_command(args: Args) -> anyhow::Result<()> {
                         // markers (if any) are still present here.
                         if let Some(output) = extract_pane_output_via_osc133(&text, max) {
                             output
+                        } else if let Some(raw) = unfinished_run(&text, &command) {
+                            clean_output(raw, max)
                         } else {
                             let lines: Vec<String> =
-                                before_last_prompt(&text).lines().map(strip_ansi).collect();
+                                searchable(&text).lines().map(strip_ansi).collect();
                             extract_pane_output(&command, &lines, max).unwrap_or_else(|_| {
                                 // Command line scrolled off the
                                 // top of the pane buffer (common

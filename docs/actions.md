@@ -77,8 +77,8 @@ Close the TUI / cancel an ongoing operation.
 
 `Cancel` has two default keys (`C-c` and `Esc`) so users from both the readline
 / bash `Ctrl-C` muscle memory and the GUI-editor `Esc` muscle memory get the
-expected behavior. When an LLM request is in flight, `Cancel` aborts the request
-without leaving the TUI. When an overlay is open (output view, describe view,
+expected behavior. When an LLM request you made is in flight, `Cancel` aborts the
+request without leaving the TUI. When an overlay is open (output view, describe view,
 command palette, prefix picker, theme picker, completion menu, add-entry dialog,
 delete-confirmation), `Cancel` closes the overlay rather than the whole TUI.
 

@@ -80,10 +80,14 @@ All notable changes to this project will be documented in this file.
   after the terminal was resized.
 - zsh: when the shell server hangs, the dropdown gives up after 1 s and stays off
   for 30 s. It used to block every key for 10 s.
+- zsh: the same goes for the ghost text of `autosuggest.enabled` without the
+  dropdown.
 - zsh: opening a shell no longer takes a second longer when the shell server can't
   start.
 - zsh: `Up` with no match erased the line instead of saying so.
 - bash: `init bash` replaced an existing `DEBUG` trap. It now runs both.
+- tmux and herdr output capture could store the output of an earlier run when the
+  end of the current one wasn't in the pane yet. It now waits up to 0.2 s for it.
 - tmux output capture stored nothing once the pane's log contained invalid UTF-8.
 - Output capture gives up after 1.5 s when `herdr` doesn't answer. It used to wait
   without a limit.

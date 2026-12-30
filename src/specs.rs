@@ -332,15 +332,16 @@ fn verify(data: &[u8], key: &[u8]) -> Result<Index> {
 }
 
 /// Put a downloaded file in place, unless it is forged or older than the
-/// one there. Returns whether it was newer.
+/// one there. Returns whether that changed anything. A damaged file is
+/// always replaced.
 fn install(data: &[u8], key: &[u8], path: &Path) -> Result<bool> {
     let new = verify(data, key)?;
-    if let Ok(current) = SpecFile::open(path) {
-        if new.released < current.index.released {
-            bail!("the downloaded specs are older than the installed ones; keeping those");
-        }
-        if new.released == current.index.released {
+    if let Ok(current) = std::fs::read(path) {
+        if current == data {
             return Ok(false);
+        }
+        if verify(&current, key).is_ok_and(|current| new.released < current.released) {
+            bail!("the downloaded specs are older than the installed ones; keeping those");
         }
     }
     if let Some(dir) = path.parent() {
@@ -379,8 +380,8 @@ pub(crate) fn update() -> Result<()> {
         bail!("the specs file is larger than {} MB", MAX_BYTES / 1_000_000);
     }
     let path = path();
-    let newer = install(&data, &PUBLIC_KEY, &path)?;
-    let state = if newer { "Updated" } else { "Already up to date" };
+    let changed = install(&data, &PUBLIC_KEY, &path)?;
+    let state = if changed { "Updated" } else { "Already up to date" };
     println!("{state}: {}", describe(&SpecFile::open(&path)?));
     Ok(())
 }
@@ -489,6 +490,26 @@ pub(crate) mod tests {
         assert!(install(&one, &public, &path).is_err(), "older");
         assert_eq!(about(&path), "second");
         assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1, "no temporary file left");
+    }
+
+    #[test]
+    fn replaces_a_damaged_file_of_the_same_release() {
+        let dir = Dir::new("repair");
+        let path = dir.0.join("specs");
+        let public = key().public_key().as_ref().to_vec();
+        let good = pack(100, &[("a", "a", r#"{"name":"a","about":"first"}"#)]);
+        let cut = &good[..good.len() - 5];
+        let mut flipped = good.clone();
+        *flipped.last_mut().unwrap() ^= 1;
+        for damaged in [cut, &flipped, b"", b"nonsense"] {
+            std::fs::write(&path, damaged).unwrap();
+            assert!(install(&good, &public, &path).unwrap());
+            assert_eq!(std::fs::read(&path).unwrap(), good);
+        }
+        // Whatever release it claims to be.
+        let newer = pack(200, &[("a", "a", "{}")]);
+        std::fs::write(&path, &newer[..newer.len() - 5]).unwrap();
+        assert!(install(&good, &public, &path).unwrap());
     }
 
     #[test]

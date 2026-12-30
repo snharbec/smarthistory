@@ -4386,8 +4386,9 @@ impl App {
         }
     }
 
-    /// Cancel the LLM request in flight, if any. Returns whether
-    /// there was one.
+    /// Cancel the LLM request in flight, if any. Returns whether the
+    /// user knows about it. An automatic suggestion is dropped without
+    /// a word, and the key that cancelled it still does its own job.
     fn cancel_llm_request(&mut self) -> bool {
         let Some(request) = self.llm_request.take() else {
             return false;
@@ -4396,6 +4397,9 @@ impl App {
         self.llm_in_flight = false;
         // Otherwise the next tick would ask for the preview again.
         self.llm_debounce_started = None;
+        if matches!(request.request_type, LlmRequestType::Preview { .. }) {
+            return false;
+        }
         self.set_status_message("LLM request cancelled".to_string());
         true
     }
@@ -13881,8 +13885,8 @@ fn run_loop(
         if app.llm_request.is_some()
             && let Some(action) = action_for_key(&app.bindings, &key, crate::tui::mode::active_mode(app))
             && matches!(action, Action::Cancel)
+            && app.cancel_llm_request()
         {
-            app.cancel_llm_request();
             continue;
         }
 

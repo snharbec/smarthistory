@@ -24,8 +24,11 @@ const MAX_ENTRIES: usize = 5000;
 const TIME_LIMIT: Duration = Duration::from_millis(1500);
 /// How long output counts as current if the spec doesn't say.
 const DEFAULT_AGE: Duration = Duration::from_secs(5);
-/// Older output is still shown while new output is on its way, up to this.
+/// How much longer output is still shown while newer isn't there: it is on
+/// its way, or the command failed.
 const STALE_AGE: Duration = Duration::from_secs(600);
+/// A command that failed isn't run again for this long.
+const RETRY_AFTER: Duration = Duration::from_secs(5);
 /// Besides the tool itself, what a spec may run.
 const PROGRAMS: &[&str] = &["git", "kubectl", "docker", "conda", "rustc", "npm", "tmux"];
 /// Never run, even as the tool itself: their arguments can be code.
@@ -470,15 +473,24 @@ fn output(argv: &[String], max_age: Duration, context: &Context) -> Option<Strin
     let file = cache_file(argv, &context.cwd, &context.cache);
     read_cached(&file, max_age).or_else(|| {
         let mut pending = context.pending.borrow_mut();
-        if !pending.iter().any(|(other, _)| other == argv) {
+        if !failed_recently(&file) && !pending.iter().any(|(other, _)| other == argv) {
             pending.push((argv.to_vec(), max_age));
         }
-        read_cached(&file, STALE_AGE)
+        read_cached(&file, max_age.saturating_add(STALE_AGE))
     })
 }
 
-/// Run a command and cache its output. That is empty if it failed: it
-/// would fail again on the next key.
+/// Next to the output of a command: exists if it failed the last time.
+fn failure_file(file: &Path) -> PathBuf {
+    file.with_extension("failed")
+}
+
+fn failed_recently(file: &Path) -> bool {
+    read_cached(&failure_file(file), RETRY_AFTER).is_some()
+}
+
+/// Run a command and cache its output. If it fails, the output from before
+/// stays, and the command isn't run on every key.
 fn refresh(argv: &[String], max_age: Duration, cwd: &Path, cache: &Path) {
     let file = cache_file(argv, cwd, cache);
     if std::fs::DirBuilder::new().recursive(true).mode(0o700).create(cache).is_err() {
@@ -499,11 +511,16 @@ fn refresh(argv: &[String], max_age: Duration, cwd: &Path, cache: &Path) {
         } else {
             std::thread::sleep(Duration::from_millis(20));
         }
-        if read_cached(&file, max_age).is_some() {
+        if read_cached(&file, max_age).is_some() || failed_recently(&file) {
             return;
         }
     }
-    let text = run(argv, cwd).unwrap_or_default();
+    let Some(text) = run(argv, cwd) else {
+        let _ = std::fs::write(failure_file(&file), "");
+        let _ = std::fs::remove_file(&lock);
+        return;
+    };
+    let _ = std::fs::remove_file(failure_file(&file));
     let temporary = file.with_extension(std::process::id().to_string());
     let written = std::fs::OpenOptions::new()
         .write(true)
@@ -558,6 +575,7 @@ fn run(argv: &[String], cwd: &Path) -> Option<String> {
         .process_group(0)
         .spawn()
         .ok()?;
+    let deadline = Instant::now() + TIME_LIMIT;
     let mut pipe = child.stdout.take()?;
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -565,16 +583,22 @@ fn run(argv: &[String], cwd: &Path) -> Option<String> {
         let _ = pipe.by_ref().take(MAX_READ * 4).read_to_end(&mut bytes);
         let _ = sender.send(bytes);
     });
-    let bytes = receiver.recv_timeout(TIME_LIMIT);
-    if bytes.is_err() {
-        // SAFETY: signals the process group created for the child, which
-        // hasn't been waited for, so its id can't belong to another.
-        unsafe {
-            libc::kill(-(child.id() as i32), libc::SIGKILL);
+    let bytes = receiver.recv_timeout(TIME_LIMIT).ok();
+    // The end of the output isn't the end of the command.
+    while bytes.is_some() {
+        match child.try_wait() {
+            Ok(Some(status)) => return bytes.filter(|_| status.success()).map(|b| String::from_utf8_lossy(&b).into_owned()),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(2)),
+            _ => break,
         }
     }
-    let status = child.wait().ok()?;
-    status.success().then(|| String::from_utf8_lossy(&bytes.unwrap_or_default()).into_owned())
+    // SAFETY: signals the process group created for the child, which
+    // hasn't been waited for, so its id can't belong to another.
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    }
+    let _ = child.wait();
+    None
 }
 
 fn field<'a>(item: &'a Json, path: &str) -> Option<&'a Json> {
@@ -869,6 +893,55 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(run(&words("false"), Path::new("/")), None);
         assert_eq!(run(&words("no-such-program-here"), Path::new("/")), None);
+    }
+
+    #[test]
+    fn gives_up_on_commands_that_only_close_their_output() {
+        let argv = ["sh", "-c", "echo a; exec >&-; exec sleep 20"].map(String::from);
+        let started = Instant::now();
+        assert_eq!(run(&argv, Path::new("/")), None);
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        // One that only takes a moment to end is fine.
+        let argv = ["sh", "-c", "echo a; exec >&-; exec sleep 0.1"].map(String::from);
+        assert_eq!(run(&argv, Path::new("/")).as_deref(), Some("a\n"));
+    }
+
+    #[test]
+    fn keeps_the_output_when_a_command_fails() {
+        let place = Place::new("fails", Live::Cached);
+        let source = place.0.cwd.join("list");
+        let argv = ["cat".to_string(), "list".into()];
+        let hour = Duration::from_secs(3600);
+        let get = || output(&argv, hour, &place.0);
+        let file = cache_file(&argv, &place.0.cwd, &place.0.cache);
+        let age = |file: &Path, by: Duration| {
+            let file = std::fs::File::options().write(true).open(file).unwrap();
+            file.set_modified(SystemTime::now() - by).unwrap();
+        };
+
+        // Fails at first: no output, and no other try right away.
+        assert_eq!(get(), None);
+        assert!(run_pending(&place.0));
+        assert_eq!(get(), None);
+        assert!(!run_pending(&place.0), "not on every key");
+        // Works a moment later, although the output is good for an hour.
+        std::fs::write(&source, "a\n").unwrap();
+        age(&failure_file(&file), RETRY_AFTER * 2);
+        assert_eq!(get(), None);
+        assert!(run_pending(&place.0));
+        assert_eq!(get().as_deref(), Some("a\n"));
+        assert!(!failure_file(&file).exists());
+
+        // Fails again once that is over: the old output is still shown.
+        std::fs::remove_file(&source).unwrap();
+        age(&file, hour + Duration::from_secs(60));
+        assert_eq!(get().as_deref(), Some("a\n"));
+        assert!(run_pending(&place.0));
+        assert_eq!(get().as_deref(), Some("a\n"));
+        assert!(!run_pending(&place.0));
+        // But not forever.
+        age(&file, hour + STALE_AGE * 2);
+        assert_eq!(get(), None);
     }
 
     #[test]

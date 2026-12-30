@@ -1342,6 +1342,72 @@ file2
         std::fs::remove_file(&path).ok();
     }
 
+    /// `ls` ran before; of the new run, the log doesn't have the end yet.
+    const LAGGING: &str = "$ ls\n\x1b]133;C\x07old\n\x1b]133;D;0\x07$ ls\n\x1b]133;C\x07new\n";
+
+    #[test]
+    fn extract_tmux_output_waits_for_the_end_of_the_command() {
+        let path = write_temp_log(LAGGING);
+        let log = path.clone();
+        let writer = std::thread::spawn(move || {
+            use std::io::Write;
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            let mut f = std::fs::OpenOptions::new().append(true).open(log).expect("open");
+            f.write_all(b"newer\n\x1b]133;D;0\x07$ ").unwrap();
+        });
+        let out = extract_tmux_output("ls", &path, Some(MAX_OUTPUT_LINES)).expect("extract");
+        writer.join().unwrap();
+        assert_eq!(out, "$ ls\nnew\nnewer");
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// If the end never comes, what is there is stored: never the output
+    /// of an older command.
+    #[test]
+    fn extract_tmux_output_never_takes_an_older_run() {
+        let path = write_temp_log(LAGGING);
+        let start = std::time::Instant::now();
+        let out = extract_tmux_output("ls", &path, Some(MAX_OUTPUT_LINES)).expect("extract");
+        assert_eq!(out, "$ ls\nnew");
+        assert!(start.elapsed() < std::time::Duration::from_millis(450));
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// bash has no markers. Started from zsh, the last one is the `C` of
+    /// `bash` itself, which must neither delay the capture nor be stored.
+    #[test]
+    fn extract_tmux_output_works_in_a_shell_inside_another() {
+        let path = write_temp_log("$ ls\n\x1b]133;C\x07old\n\x1b]133;D;0\x07% bash\n\x1b]133;C\x07$ ls\nnew\n");
+        let start = std::time::Instant::now();
+        let out = extract_tmux_output("ls", &path, Some(MAX_OUTPUT_LINES)).expect("extract");
+        assert_eq!(out, "$ ls\nnew");
+        assert!(start.elapsed() < std::time::Duration::from_millis(150));
+        assert!(extract_tmux_output("old", &path, None).is_err(), "nothing from before");
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// The same for herdr, where the pane is read again.
+    #[test]
+    fn read_finished_reads_again_until_the_command_ended() {
+        let finished = format!("{LAGGING}\x1b]133;D;0\x07$ ");
+        let mut reads = 0;
+        let text = read_finished("ls", || {
+            reads += 1;
+            Some(if reads < 3 { LAGGING.to_string() } else { finished.clone() })
+        });
+        assert_eq!((text.as_deref(), reads), (Some(finished.as_str()), 3));
+
+        let mut reads = 0;
+        let text = read_finished("ls", || {
+            reads += 1;
+            (reads == 1).then(|| LAGGING.to_string())
+        });
+        assert_eq!(text.as_deref(), Some(LAGGING), "keeps what it has");
+        assert_eq!(unfinished_command(LAGGING), Some("\x1b]133;D;0\x07$ ls\n\x1b]133;C\x07new\n"));
+        assert_eq!(read_finished("ls", || Some("no markers".into())).as_deref(), Some("no markers"));
+        assert_eq!(read_finished("ls", || None), None);
+    }
+
     #[test]
     fn extract_tmux_output_gives_up_soon_when_the_command_is_missing() {
         let path = write_temp_log("something else\n");

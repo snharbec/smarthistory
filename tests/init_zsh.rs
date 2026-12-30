@@ -4,8 +4,11 @@
 //! Skipped where zsh isn't installed.
 #![cfg(unix)]
 
+use std::io::{Read, Write};
+use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 struct Drawn {
     /// The list, without the first line (the text after the cursor).
@@ -38,8 +41,8 @@ fn paint(name: &str, p: &Paint) -> Option<Drawn> {
     paint_with(name, p, "")
 }
 
-/// `extra` is run right before painting.
-fn paint_with(name: &str, p: &Paint, extra: &str) -> Option<Drawn> {
+/// Run `script` in a `zsh -f` after the init snippet, with its own `HOME`.
+fn zsh(name: &str, config: &str, script: &str) -> Option<Output> {
     if Command::new("zsh").arg("--version").output().is_err() {
         eprintln!("zsh not found, skipping");
         return None;
@@ -49,15 +52,32 @@ fn paint_with(name: &str, p: &Paint, extra: &str) -> Option<Drawn> {
     std::fs::create_dir_all(home.join(".config/smarthistory")).unwrap();
     std::fs::write(
         home.join(".config/smarthistory/config"),
-        format!("shellserver.enabled=off\ndropdown.enabled=on\ntheme.dark=luna\n{}", p.config),
+        format!("shellserver.enabled=off\ndropdown.enabled=on\ntheme.dark=luna\n{config}"),
     )
     .unwrap();
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_smarthistory"));
+    let path = format!("{}:{}", bin.parent().unwrap().display(), std::env::var("PATH").unwrap_or_default());
+    let out = Command::new("zsh")
+        .args(["-f", "-c", &format!("eval \"$(smarthistory init zsh)\"\n{script}")])
+        .env("HOME", &home)
+        .env("PATH", path)
+        .env("COLORTERM", "truecolor")
+        .env("LC_ALL", "C.UTF-8")
+        .env_remove("TMUX")
+        .env_remove("HERDR_PANE_ID")
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    Some(out)
+}
+
+/// `extra` is run right before painting.
+fn paint_with(name: &str, p: &Paint, extra: &str) -> Option<Drawn> {
     let list = |f: fn(&(&str, &str, &str)) -> String| {
         p.rows.iter().map(|r| format!("'{}'", f(r).replace('\'', "'\\''"))).collect::<Vec<_>>().join(" ")
     };
     let script = format!(
-        r#"eval "$(smarthistory init zsh)"
-        COLUMNS={} LINES={} BUFFER=git LBUFFER=git
+        r#"COLUMNS={} LINES={} BUFFER=git LBUFFER=git
         _smarthistory_dropdown_candidates=({}) _smarthistory_dropdown_meta=({}) _smarthistory_dropdown_exit=({})
         _smarthistory_dropdown_active_kind={} _smarthistory_dropdown_chosen={} _smarthistory_dropdown_selected={}
         {extra}
@@ -76,17 +96,7 @@ fn paint_with(name: &str, p: &Paint, extra: &str) -> Option<Drawn> {
         u8::from(p.selected.is_some()),
         p.selected.unwrap_or(0),
     );
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_smarthistory"));
-    let path = format!("{}:{}", bin.parent().unwrap().display(), std::env::var("PATH").unwrap_or_default());
-    let out = Command::new("zsh")
-        .args(["-f", "-c", &script])
-        .env("HOME", &home)
-        .env("PATH", path)
-        .env("COLORTERM", "truecolor")
-        .env("LC_ALL", "C.UTF-8")
-        .output()
-        .unwrap();
-    let _ = std::fs::remove_dir_all(&home);
+    let out = zsh(name, p.config, &script)?;
     let text = String::from_utf8(out.stdout).unwrap();
     let mut lines = Vec::new();
     let mut widths = Vec::new();
@@ -280,4 +290,77 @@ fn low_windows_have_no_space_to_spare() {
     assert_eq!(d.lines.len(), 5, "four rows and the footer: {:#?}", d.lines);
     let d = paint("low-enough", &p(10)).unwrap();
     assert_eq!(d.lines.len(), 6, "three rows, the footer and space: {:#?}", d.lines);
+}
+
+#[test]
+fn card_title_is_the_whole_command() {
+    let config = "dropdown.look=card\n";
+    for (line, title) in [("git ", "+- git -"), ("git ch", "+- git -"), ("kubectl get ", "+- kubectl -")] {
+        let extra = format!("BUFFER='{line}' LBUFFER='{line}' _smarthistory_dropdown_kinds=(command)");
+        let p = Paint { config, size: (50, 24), kind: "search", selected: None, rows: &[("git checkout", "", "")] };
+        let Some(d) = paint_with("title", &p, &extra) else { return };
+        assert!(d.lines[0].starts_with(title), "{line:?}: {}", d.lines[0]);
+    }
+}
+
+/// A shell server that sends `reply` to every request, or never answers.
+/// Returns the zsh code that connects to it.
+fn fake_server(name: &str, reply: Option<&'static str>) -> (PathBuf, String) {
+    let socket = PathBuf::from("/tmp").join(format!("sh-fake-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        let mut open = Vec::new();
+        for mut stream in listener.incoming().flatten() {
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while !request.ends_with(b"\0\0") && stream.read_exact(&mut byte).is_ok() {
+                request.push(byte[0]);
+            }
+            match reply {
+                Some(reply) => drop(stream.write_all(reply.as_bytes())),
+                None => open.push(stream),
+            }
+        }
+    });
+    let connect = format!(
+        "zmodload zsh/net/socket zsh/system; zmodload -F zsh/datetime p:EPOCHSECONDS
+        _smarthistory_server_socket={} _smarthistory_server_ok=1\n",
+        socket.display()
+    );
+    (socket, connect)
+}
+
+#[test]
+fn captures_keep_their_warnings_to_themselves() {
+    let (socket, connect) = fake_server("warns", Some("SH1 0 0 7\nWARNING"));
+    // Two commands: what the first one's record says comes with the second.
+    let run = |name: &str, setup: &str| {
+        let script = format!(
+            "{connect}{setup}
+            mkdir -p ~/.cache/tmux-history; : > ~/.cache/tmux-history/output-%1.log
+            for c in one two; do _smarthistory_preexec $c; _smarthistory_precmd; done"
+        );
+        zsh(name, "", &script).map(|out| String::from_utf8(out.stderr).unwrap())
+    };
+    let Some(plain) = run("warn-add", "") else { return };
+    assert_eq!(plain.trim(), "WARNING", "`add` has something to say");
+    assert_eq!(run("warn-tmux", "TMUX=x TMUX_PANE=%1").unwrap(), "");
+    assert_eq!(run("warn-herdr", "HERDR_PANE_ID=1").unwrap(), "");
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
+fn ghost_text_doesnt_wait_for_a_server_that_hangs() {
+    let (socket, connect) = fake_server("hangs", None);
+    let script = format!(
+        "{connect}for BUFFER in g gi git; do CURSOR=$#BUFFER; _smarthistory_autosuggest_render; done; print done"
+    );
+    let started = Instant::now();
+    let Some(out) = zsh("hangs", "autosuggest.enabled=on\ndropdown.enabled=off\n", &script) else { return };
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "done", "{}", String::from_utf8_lossy(&out.stderr));
+    let took = started.elapsed();
+    // It did ask, and gave up once for all three keys.
+    assert!(took > Duration::from_millis(900) && took < Duration::from_secs(5), "{took:?}");
+    let _ = std::fs::remove_file(socket);
 }
