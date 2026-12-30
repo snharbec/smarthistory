@@ -387,7 +387,10 @@ pub(crate) fn start_if_due(conn: &Connection, cfg: &Config) {
 }
 
 fn spawn_detached() -> anyhow::Result<()> {
-    let mut cmd = Command::new(std::env::current_exe()?);
+    // Linux names a program that was replaced since it was started, such
+    // as the shell server's, `<path> (deleted)`.
+    let exe = std::env::current_exe().ok().filter(|exe| exe.exists());
+    let mut cmd = Command::new(exe.unwrap_or_else(|| "smarthistory".into()));
     cmd.args(["sync", "--auto"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(unix)]
     {

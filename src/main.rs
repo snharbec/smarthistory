@@ -11,6 +11,7 @@ mod debounce;
 mod deletions;
 mod files;
 mod highlight;
+mod importers;
 mod jira;
 mod llm;
 mod multiplexer;
@@ -586,6 +587,24 @@ enum Commands {
     },
     /// One-time import of history from an existing atuin database.
     ImportAtuin,
+    /// Import the history file of zsh.
+    ///
+    /// Adds the commands that aren't in the history yet, with the time
+    /// of their last run if the file has it (`EXTENDED_HISTORY`). The
+    /// file doesn't tell where a command ran or whether it worked, so the
+    /// directory stays empty and the exit status is 0. Can be repeated.
+    ImportZsh {
+        /// The history file. Defaults to `~/.zsh_history`, or the one in
+        /// `$ZDOTDIR`.
+        file: Option<PathBuf>,
+    },
+    /// Import the history file of bash.
+    ///
+    /// Like `import-zsh`. The file has times if `HISTTIMEFORMAT` was set.
+    ImportBash {
+        /// The history file. Defaults to `~/.bash_history`.
+        file: Option<PathBuf>,
+    },
     /// Print every history entry (no filter).
     List {
         /// Comma-separated list of columns to return. Available: command,
@@ -10432,49 +10451,12 @@ fn run_command(args: Args) -> anyhow::Result<()> {
             let name = cmd.get_name().to_string();
             clap_complete::generate(shell, &mut cmd, name, &mut std::io::stdout());
         }
-        Commands::ImportAtuin => {
-            let atuin_db =
-                PathBuf::from(env::var("HOME").unwrap()).join(".local/share/atuin/history.db");
-            if !atuin_db.exists() {
-                anyhow::bail!("Atuin database not found at {:?}", atuin_db);
-            }
-
-            let atuin_conn = Connection::open(atuin_db)?;
-            let mut stmt =
-                atuin_conn.prepare("SELECT command, cwd, session, exit, timestamp, duration FROM history")?;
-            let history_iter = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i32>(3)?,
-                    row.get::<_, i64>(4)?,
-                ))
-            })?;
-
-            // Atuin stores its timestamps as Unix epoch *nanoseconds*,
-            // while the smarthistory `history.timestamp` column stores
-            // Unix epoch *seconds*. Converting ns -> s here keeps the
-            // ordering and the age / diff formatting in the TUI sane.
-            // We also use `INSERT OR IGNORE` so that re-running the
-            // import doesn't trip the unique index on
-            // (command, directory, session_id) for entries that are
-            // already present.
-            let cfg = Config::load();
-            let mut count = 0;
-            for entry in history_iter {
-                let (command, cwd, session, exit, timestamp) = entry?;
-                if cfg.ignores(&command) {
-                    continue;
-                }
-                let ts_seconds = timestamp / 1_000_000_000;
-                conn.execute(
-                    "INSERT OR IGNORE INTO history (command, directory, session_id, exit_code, timestamp) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![command, cwd, session, exit, ts_seconds],
-                )?;
-                count += 1;
-            }
-            println!("Imported {} entries from Atuin.", count);
+        Commands::ImportAtuin => crate::importers::import_atuin(&conn)?,
+        Commands::ImportZsh { file } => {
+            crate::importers::import_shell(&conn, crate::importers::Shell::Zsh, file.as_deref())?;
+        }
+        Commands::ImportBash { file } => {
+            crate::importers::import_shell(&conn, crate::importers::Shell::Bash, file.as_deref())?;
         }
         Commands::List { fields, table } => {
             let selected_fields = fields.unwrap_or_else(|| vec!["command".to_string()]);
