@@ -475,7 +475,7 @@
 
     #[test]
     fn delete_comment_removes_it_and_reports_true() {
-        let conn = search_test_db();
+        let conn = import_test_db();
         add_comment(&conn, "ls -la", "deploy").unwrap();
         assert!(delete_comment(&conn, "ls -la").unwrap());
         assert_eq!(resolve_comment(&conn, "deploy").unwrap(), None);
@@ -484,68 +484,47 @@
 
     #[test]
     fn delete_comment_on_missing_command_reports_false() {
-        let conn = search_test_db();
+        let conn = import_test_db();
         assert!(!delete_comment(&conn, "nope").unwrap());
     }
 
-    /// Build the minimal schema `import_history_rows` (and the other
-    /// `import_*` export/import helpers) needs: `history` with its
-    /// dedup index, its two side tables, plus `file_events`,
-    /// `project_sessions`, `project_current`, and `project_pause`.
+    #[test]
+    fn a_new_run_replaces_the_duration() {
+        let conn = import_test_db();
+        let duration = |row: Option<HistoryExportRow>| {
+            if let Some(row) = row {
+                import_history_rows(&conn, &[row], "here", 1).unwrap();
+            }
+            conn.query_row("SELECT duration_ms FROM history", [], |r| r.get::<_, Option<i64>>(0)).unwrap()
+        };
+        upsert_history_row(&conn, "make", "/d", "s", 0, Some(1500)).unwrap();
+        assert_eq!(duration(None), Some(1500));
+        upsert_history_row(&conn, "make", "/d", "s", 0, None).unwrap();
+        assert_eq!(duration(None), None, "the last run's isn't known");
+        let run = |timestamp, duration_ms| Some(HistoryExportRow {
+            timestamp,
+            duration_ms,
+            ..export_row("make", "/d", "s")
+        });
+        assert_eq!(duration(run(5, Some(5))), None, "an older run");
+        let later = i64::from(u32::MAX);
+        assert_eq!(duration(run(later, None)), None);
+        assert_eq!(duration(run(later, Some(7))), Some(7), "the same run, now with its duration");
+        assert_eq!(duration(run(later, None)), Some(7));
+        let texts = [0, 340, 1000, 9990, 45_000, 125_000, 4_200_000].map(crate::util::format_duration_ms);
+        assert_eq!(texts, ["0ms", "340ms", "1.0s", "9.9s", "45s", "2m05s", "1h10m"]);
+    }
+
+    /// An empty database with the real schema.
     fn import_test_db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE history (
-                id INTEGER PRIMARY KEY,
-                command TEXT NOT NULL,
-                directory TEXT NOT NULL,
-                session_id TEXT NOT NULL,
-                exit_code INTEGER,
-                timestamp INTEGER,
-                mode TEXT NOT NULL DEFAULT 'command',
-                host TEXT,
-                changed_at INTEGER
-            );
-            CREATE UNIQUE INDEX idx_history_dedup ON history (command, directory, session_id);
-            CREATE TABLE command_comments (command TEXT PRIMARY KEY, comment TEXT NOT NULL);
-            CREATE TABLE history_output (
-                history_id INTEGER PRIMARY KEY,
-                output TEXT NOT NULL,
-                captured_at INTEGER,
-                FOREIGN KEY (history_id) REFERENCES history(id)
-            );
-            CREATE TABLE file_events (
-                id INTEGER PRIMARY KEY,
-                path TEXT NOT NULL,
-                event_kind TEXT NOT NULL,
-                project_slug TEXT,
-                timestamp INTEGER NOT NULL
-            );
-            CREATE TABLE project_sessions (
-                id INTEGER PRIMARY KEY,
-                project_slug TEXT NOT NULL,
-                start_ts INTEGER NOT NULL,
-                end_ts INTEGER,
-                end_reason TEXT
-            );
-            CREATE TABLE project_current (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                project_slug TEXT NOT NULL,
-                set_ts INTEGER NOT NULL
-            );
-            CREATE TABLE project_pause (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                paused_slug TEXT,
-                paused_at INTEGER NOT NULL
-            );",
-        )
-        .unwrap();
-        crate::sources::ensure_sources_table(&conn).unwrap();
+        init_schema(&conn).unwrap();
         conn
     }
 
     fn export_row(command: &str, directory: &str, session_id: &str) -> HistoryExportRow {
         HistoryExportRow {
+            duration_ms: None,
             id: None,
             command: command.to_string(),
             directory: directory.to_string(),
@@ -774,10 +753,12 @@
                 CommentExportRow {
                     command: "make".to_string(),
                     comment: "peer text".to_string(),
+                    updated_at: None,
                 },
                 CommentExportRow {
                     command: "ls".to_string(),
                     comment: "list".to_string(),
+                    updated_at: None,
                 },
             ],
             file_events: vec![],
@@ -785,6 +766,7 @@
             project_current: None,
             project_pause: None,
             sources: vec![],
+            deleted: vec![],
         };
         apply_import(&conn, &export, "here", true).unwrap();
         assert_eq!(comment_of(&conn, "make"), "edited here");
@@ -872,6 +854,7 @@
             &[CommentExportRow {
                 command: "never-run-command".to_string(),
                 comment: "RUST".to_string(),
+                updated_at: None,
             }],
             false,
         )
@@ -895,6 +878,7 @@
             &[CommentExportRow {
                 command: "ls -la".to_string(),
                 comment: "first".to_string(),
+                updated_at: None,
             }],
             false,
         )
@@ -904,6 +888,7 @@
             &[CommentExportRow {
                 command: "ls -la".to_string(),
                 comment: "second".to_string(),
+                updated_at: None,
             }],
             false,
         )

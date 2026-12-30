@@ -508,6 +508,7 @@ pub(crate) fn pages() -> Vec<Page> {
                     false,
                 ),
                 switch("complete.live", "Live values", "Runs git and others to suggest branches and the like", true),
+                switch("complete.learn", "Usual ones first", "Sorts arguments by how often your history has them", true),
                 number("complete.history", "History rows", "Commands from history above the arguments", "3", 0, 1),
                 switch("autosuggest.enabled", "Ghost text", "Shows the rest of the newest match after the cursor", false),
                 switch("globcomplete.enabled", "File patterns", "Tab after *.rs picks a file in the TUI", false),
@@ -688,6 +689,15 @@ pub(crate) fn pages() -> Vec<Page> {
                 switch("shellserver.enabled", "Shell server", "Answers the shell faster than a new process", true),
                 switch("shellserver.monitor", "Watch panes", "Keeps the state of the multiplexer up to date", true),
                 number("shellserver.monitor.interval", "Watch every", "Milliseconds between two looks", "2000", 250, 250),
+                setting("sync.hosts", "Sync with", "Machines to exchange history with, as given to ssh", "", Kind::Words)
+                    .heading("Sync"),
+                setting("sync.interval", "Sync every", "Minutes between automatic syncs, or off", "off", Kind::Number {
+                    min: 1,
+                    max: u64::MAX,
+                    step: 5,
+                    word: Some("off"),
+                }),
+                text("sync.remotecommand", "Remote command", "How to run smarthistory there, such as a full path", "smarthistory"),
                 switch("daemon.enabled", "File watcher", "Lets smarthistory daemon record changed files", true)
                     .heading("File watcher"),
                 setting("daemon.watch", "Folders", "Folders to watch, those of your projects if empty", "", Kind::Words),

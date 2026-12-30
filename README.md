@@ -208,6 +208,8 @@ no equivalent of.
 
 ```bash
 smarthistory search [QUERY] [flags]     # print matching rows
+smarthistory search --failed --since 1d # what failed since yesterday (also --until, --host NAME)
+smarthistory search --sort slowest -f duration,command  # the slowest commands (also --longer-than 30s)
 smarthistory next  [COMMAND]            # most-probable next command (omit for most-frequent recent)
 smarthistory clean [QUERY] [flags]      # bulk-delete matching entries
 smarthistory prune <DAYS> [-f]          # delete entries older than N days
@@ -225,9 +227,10 @@ smarthistory config list               # print all config values
 smarthistory config check              # validate the config file
 smarthistory check [--prefix <char>]   # health-check prefix modes (--prefix to check one)
 smarthistory import-atuin              # import from atuin
+smarthistory import-zsh [FILE]         # import ~/.zsh_history, or import-bash for ~/.bash_history
 smarthistory export FILE|- [--since 7d] [--history-only] [--no-output]  # JSON backup (- = stdout)
 smarthistory import FILE|-             # merge an export back in (- = stdin)
-smarthistory sync HOST [--since 7d]    # exchange history with another machine over ssh (see below)
+smarthistory sync [HOST] [--since 7d]  # exchange history with other machines over ssh (see below)
 smarthistory update                    # normalize stored directory paths
 smarthistory ask <question>            # ask the LLM a question from the console (see below)
 smarthistory comments list|add|delete  # manage comment-expansion entries
@@ -246,11 +249,23 @@ smarthistory sync laptop --since 7d    # just the last week (e.g. the first time
 smarthistory sync laptop --pull-only   # or --push-only
 ```
 
+To keep machines in sync by itself, name them in the config file of one of them:
+
+```sh
+sync.hosts=laptop server
+sync.interval=15                       # minutes
+```
+
+A command you run then also starts a sync in the background if the last one is
+that long ago. It can't ask for a password, so `ssh laptop` has to work without
+one, for example with an ssh agent. `smarthistory sync --status` shows when it
+last worked and what went wrong, and `smarthistory sync` syncs with all of them now.
+
 - HOST goes to `ssh` unchanged, so `~/.ssh/config` aliases work. Set
-  `SMARTHISTORY_SSH` to run something else, e.g. `ssh -o BatchMode=yes` for a
-  cron or launchd job, which is how to keep machines in sync continuously.
-- If `smarthistory` isn't on the PATH of a non-interactive ssh shell on HOST,
-  pass `--remote-command ~/.cargo/bin/smarthistory`.
+  `SMARTHISTORY_SSH` to run something else.
+- If `smarthistory` isn't on the PATH of a non-interactive ssh shell on HOST, set
+  `sync.remotecommand=~/.cargo/bin/smarthistory`, or pass it with
+  `--remote-command`.
 - The first sync with a host sends the whole history unless `--since` limits
   it. Syncing again is always safe: entries are merged, never duplicated, and
   the newest run of a command wins.
@@ -262,8 +277,11 @@ smarthistory sync laptop --pull-only   # or --push-only
   `SMARTHISTORY_HOST` on machines whose hostname isn't stable or unique.
 - Comments are added where a command has none yet, but a comment already on
   a machine is never replaced, so an edited comment doesn't spread.
-- Deleting an entry or a comment doesn't delete it on other machines, and the
-  next sync may bring it back.
+- An entry or a comment that you delete, in the TUI or with `clean`, is deleted on
+  the other machines too, unless it ran again since. smarthistory remembers a hash
+  of it, so that neither a sync nor an import brings it back;
+  `import --restore-deleted` does. `prune` only concerns the machine it runs on.
+  This needs a version that knows deletions on every machine.
 - A plain `sync` after a narrower `--since` still picks up from the last full
   sync. Two machines with the same host name are refused (set
   `SMARTHISTORY_HOST` on one of them).
@@ -663,6 +681,8 @@ starting with `#` are comments; blank lines are ignored.
 | `panes.layout=bottom\|right`     | Dock the detail panes below the list or in a right column (Details over Output Preview). | `bottom`                                       |
 | `tmuxpaneoutputdir=~/path`       | Directory containing per-pane tmux logs.                     | `~/.cache/tmux-history`                        |
 | `history.ignore=<pattern>`       | Commands that are never recorded, e.g. `*token=*`. Repeatable. | (none)                                       |
+| `sync.hosts=<host> ...`          | Machines that `smarthistory sync` exchanges history with.     | (none)                                       |
+| `sync.interval=off\|<minutes>`   | Sync with them in the background this often.                  | `off`                                        |
 | `ignorecapture=cmd1 cmd2 ...`    | Commands whose output is never captured.                     | `vi nvim vim top htop emacs more less lazygit` |
 | `capturelines=N` or `=ALL`       | Default number of captured output lines.                     | `20`                                           |
 | `capturelines.<cmd>=N` or `=ALL` | Per-command override.                                        | inherits `capturelines`                        |

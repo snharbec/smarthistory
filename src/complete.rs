@@ -5,9 +5,11 @@
 //! reads one spec, and prints one line per suggestion (see [`print`]).
 //! What takes longer is left for a second call, see [`values`].
 
+mod usage;
 pub(crate) mod values;
 
 use crate::specs::{Arg, Choice, Command, OneOrMany, Opt, Catalog, Value, names};
+use std::cmp::Reverse;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -187,6 +189,8 @@ impl Level {
 /// What the words before the one being typed amount to.
 struct Position {
     levels: Vec<Level>,
+    /// The names of each subcommand so far.
+    path: Vec<Vec<String>>,
     /// Arguments of the innermost command so far.
     arguments: usize,
     /// The options given so far.
@@ -233,6 +237,7 @@ impl Position {
         let spec = file.command(tool)?;
         let mut here = Position {
             levels: vec![Level::new(spec, file, &none)],
+            path: Vec::new(),
             arguments: 0,
             given: HashSet::new(),
             only_arguments: false,
@@ -276,9 +281,11 @@ impl Position {
         }
         if !self.only_arguments {
             if self.arguments == 0
-                && let Some((_, command)) = self.innermost().command.commands.find(word)
+                && let Some((key, command)) = self.innermost().command.commands.find(word)
             {
+                let names = names(key).map(str::to_string).collect();
                 let level = Level::new(command.clone(), file, &self.innermost().values);
+                self.path.push(names);
                 self.levels.push(level);
                 return;
             }
@@ -598,6 +605,7 @@ fn suggest(
     if words.len() < 2 {
         return nothing();
     }
+    let mut starts: Vec<usage::Start> = Vec::new();
     if let Some((name, text)) = alias.and_then(|a| a.split_once('='))
         && words[0].text == name
         && let Some(mut expansion) = split(text)
@@ -606,11 +614,15 @@ fn suggest(
             expansion.pop();
         }
         if !expansion.is_empty() {
+            let typed = words.len() - 1;
             words.splice(..1, expansion);
             // The alias can stand for a wrapper: `_` for `sudo`.
             words.drain(..command_at(&words));
             if words.len() < 2 {
                 return nothing();
+            }
+            if let Some(end) = words.len().checked_sub(typed).filter(|end| *end > 0) {
+                starts.push((name.to_string(), words[1..end].iter().map(|w| w.text.clone()).collect()));
             }
         }
     }
@@ -661,12 +673,21 @@ fn suggest(
         }
     }
 
+    let usage = match &context.history {
+        Some(history) if !rows.is_empty() => {
+            starts.push((tool.to_string(), Vec::new()));
+            starts.dedup_by(|a, b| a.0 == b.0);
+            usage::Usage::read(history, &starts, &here.path, here.innermost().command.whole_flags)
+        }
+        _ => usage::Usage::default(),
+    };
+
     let before = &line[..last.start];
     // Text the shell expands can be replaced, but not kept: that would
     // need its original quoting.
     let expands = line[last.start..].contains(['$', '`']);
     let mut matched_from = None;
-    let mut found: Vec<(u8, u8, Suggestion)> = Vec::new();
+    let mut found: Vec<(u8, Reverse<u32>, u8, Suggestion)> = Vec::new();
     let mut seen = HashSet::new();
     for row in rows {
         if expands && (row.base > 0 || !kept.is_empty()) {
@@ -697,6 +718,7 @@ fn suggest(
         };
         found.push((
             rank,
+            Reverse(usage.of(row.kind, &row.names)),
             100 - row.priority.min(100),
             Suggestion {
                 kind: row.kind,
@@ -709,7 +731,7 @@ fn suggest(
         ));
     }
     // Stable, so equals stay in the order of the spec.
-    found.sort_by_key(|(rank, priority, _)| (*rank, *priority));
+    found.sort_by_key(|(rank, used, priority, _)| (*rank, *used, *priority));
     let typed = typed[matched_from.unwrap_or(0)..].to_string();
     (typed, found.into_iter().take(limit).map(|(.., s)| s).collect())
 }
@@ -718,7 +740,7 @@ fn suggest(
 /// [`Live::Run`] would find more, else `0`. Then one line per suggestion,
 /// tab-separated: kind, flag, label, description, resulting line. The flag
 /// is `!` (dangerous), `+` (needs more), `/` (a folder) or `.`.
-pub(crate) fn print(line: &str, alias: Option<&str>, limit: usize, live: Live) {
+pub(crate) fn print(line: &str, alias: Option<&str>, limit: usize, live: Live, learn: bool) {
     use std::fmt::Write;
     // No specs, no suggestions: the dropdown then shows history only.
     let mut file = Catalog::open(&crate::specs::path(), crate::specs::personal_dir());
@@ -730,6 +752,7 @@ pub(crate) fn print(line: &str, alias: Option<&str>, limit: usize, live: Live) {
         cwd: std::env::current_dir().unwrap_or_default(),
         home: std::env::var_os("HOME").unwrap_or_default().into(),
         cache: socket.with_file_name("complete"),
+        history: learn.then(crate::get_db_path),
         pending: RefCell::default(),
     };
     let (typed, suggestions) = complete(line, alias, &mut file, limit, &context);
@@ -808,7 +831,7 @@ mod tests {
             std::fs::write(folder.join("src/main.rs"), "").unwrap();
             std::fs::write(folder.join("notes.txt"), "").unwrap();
             let cache = folder.with_extension("cache");
-            Context { live, cwd: folder.clone(), home: folder, cache, pending: RefCell::default() }
+            Context { live, cwd: folder.clone(), home: folder, cache, history: None, pending: RefCell::default() }
         }
         fn run(&self, line: &str, alias: Option<&str>, context: &Context) -> Vec<Suggestion> {
             complete(line, alias, &mut Catalog::open(&self.0, self.0.with_extension("own")), 100, context).1
@@ -963,6 +986,30 @@ mod tests {
             std::fs::write(folder.join(name), "").unwrap();
         }
         assert_eq!(specs.lines("edit x"), [r"edit x\\other"]);
+    }
+
+    #[test]
+    fn puts_first_what_is_used_most() {
+        let specs = Specs::new("usage");
+        let mut context = specs.context(Live::Off);
+        let history = specs.0.with_extension("db");
+        let _ = std::fs::remove_file(&history);
+        let conn = rusqlite::Connection::open(&history).unwrap();
+        crate::init_schema(&conn).unwrap();
+        for (command, at) in ["git clean", "git clean -n", "git co HEAD -f", "gc --cleanup=strip", "gitk x"].iter().zip(1i64..) {
+            conn.execute("INSERT INTO history (command, directory, session_id, timestamp) VALUES (?1, '', '', ?2)", (command, at)).unwrap();
+        }
+        context.history = Some(history.clone());
+        let lines = |line: &str, alias: Option<&str>| {
+            specs.run(line, alias, &context).into_iter().map(|s| s.line).collect::<Vec<_>>()
+        };
+        assert_eq!(lines("git c", None), ["git clean", "git checkout ", "git commit", "git clone "]);
+        assert_eq!(lines("git commit --", None)[0], "git commit --message ", "gc isn't known to be git");
+        assert_eq!(lines("gc --", Some("gc=git commit"))[0], "gc --cleanup=");
+        assert_eq!(lines("gc --cleanup=", Some("gc=git commit"))[0], "gc --cleanup=strip");
+        assert_eq!(lines("git co -", None)[0], "git co --force", "typed as -f, and as co");
+        assert_eq!(lines("git co", None)[..2], ["git co ", "git commit"]);
+        let _ = std::fs::remove_file(&history);
     }
 
     #[test]

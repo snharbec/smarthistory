@@ -12,6 +12,10 @@
 //! made the export (`HistoryExport::exported_at`) and is only ever
 //! compared with that machine's own timestamps, so clock skew between
 //! the two machines doesn't matter.
+//!
+//! With `sync.interval`, recording a command also starts a sync in the
+//! background when one is due ([`start_if_due`]). That needs no service,
+//! and a machine nobody works on has nothing to send.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -20,7 +24,7 @@ use anyhow::Context;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
-    ExportOptions, HistoryExport, apply_import, build_export, parse_time_bound,
+    Config, ExportOptions, HistoryExport, apply_import, build_export, parse_time_bound,
     parse_time_bound_at,
 };
 
@@ -54,6 +58,17 @@ pub(crate) fn ensure_sync_peers_table(conn: &Connection) -> anyhow::Result<()> {
         )",
         [],
     )?;
+    // When a sync was last tried and last worked, and why it failed.
+    let known = conn
+        .prepare("PRAGMA table_info(sync_peers)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for column in ["tried_at INTEGER", "synced_at INTEGER", "error TEXT"] {
+        let name = column.split(' ').next().unwrap_or_default();
+        if !known.iter().any(|k| k == name) {
+            conn.execute(&format!("ALTER TABLE sync_peers ADD COLUMN {column}"), [])?;
+        }
+    }
     Ok(())
 }
 
@@ -144,6 +159,10 @@ fn same_host_error(host: &str, label: &str) -> anyhow::Error {
          of them"
     )
 }
+
+/// What an automatic sync runs: nobody can answer a question, and it must
+/// not hang when the other machine is off or the network goes away.
+const UNATTENDED_SSH: &str = "ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15";
 
 /// The program and leading arguments to run instead of plain `ssh`.
 fn ssh_program() -> Vec<String> {
@@ -255,8 +274,8 @@ pub(crate) fn sync(conn: &Connection, host: &str, opts: &SyncOptions) -> anyhow:
             ),
         }
         eprintln!(
-            "Pulled from {host}: {} new, {} updated",
-            stats.imported, stats.updated
+            "Pulled from {host}: {} new, {} updated, {} deleted",
+            stats.imported, stats.updated, stats.deleted
         );
     }
 
@@ -285,7 +304,170 @@ pub(crate) fn sync(conn: &Connection, host: &str, opts: &SyncOptions) -> anyhow:
         {
             save_pushed(conn, host, at)?;
         }
-        eprintln!("Pushed to {host}: {} entries", export.history.len());
+        eprintln!("Pushed to {host}: {} entries, {} deletions", export.history.len(), export.deleted.len());
+    }
+    Ok(())
+}
+
+/// [`sync`], keeping the result for [`print_status`].
+pub(crate) fn sync_and_note(conn: &Connection, host: &str, opts: &SyncOptions) -> anyhow::Result<()> {
+    let started = chrono::Utc::now().timestamp();
+    // Now, so that no automatic sync starts meanwhile.
+    note(conn, host, "tried_at", &started)?;
+    let result = sync(conn, host, opts);
+    match &result {
+        Ok(()) => {
+            note(conn, host, "synced_at", &started)?;
+            note(conn, host, "error", &None::<String>)?;
+        }
+        Err(e) => {
+            note(conn, host, "error", &format!("{e:#}"))?;
+        }
+    }
+    result
+}
+
+fn note(conn: &Connection, host: &str, column: &str, value: &dyn rusqlite::ToSql) -> rusqlite::Result<usize> {
+    conn.execute(
+        &format!(
+            "INSERT INTO sync_peers (peer, {column}) VALUES (?1, ?2) \
+             ON CONFLICT (peer) DO UPDATE SET {column} = excluded.{column}"
+        ),
+        params![host, value],
+    )
+}
+
+/// `sync` without a host. One that can't be reached doesn't keep the
+/// others from being synced.
+pub(crate) fn sync_all(conn: &Connection, hosts: &[String], opts: &SyncOptions) -> anyhow::Result<()> {
+    if hosts.is_empty() {
+        anyhow::bail!("which machine? Give its name, or set sync.hosts in the config");
+    }
+    let mut failed = Vec::new();
+    for host in hosts {
+        if let Err(e) = sync_and_note(conn, host, opts) {
+            eprintln!("Error: {host}: {e:#}");
+            failed.push(host.as_str());
+        }
+    }
+    if !failed.is_empty() {
+        anyhow::bail!("couldn't sync with {}", failed.join(", "));
+    }
+    Ok(())
+}
+
+/// The configured machines whose last sync, or last try, is at least
+/// `sync.interval` ago.
+fn due(conn: &Connection, cfg: &Config, now: i64) -> anyhow::Result<Vec<String>> {
+    let mut due = Vec::new();
+    if cfg.sync_interval == 0 {
+        return Ok(due);
+    }
+    let interval = i64::try_from(cfg.sync_interval.saturating_mul(60)).unwrap_or(i64::MAX);
+    for host in &cfg.sync_hosts {
+        let tried: Option<i64> = conn
+            .query_row("SELECT tried_at FROM sync_peers WHERE peer = ?1", [host], |r| r.get(0))
+            .optional()?
+            .flatten();
+        // One in the future is from before the clock was corrected.
+        if tried.is_none_or(|at| at > now || now - at >= interval) {
+            due.push(host.clone());
+        }
+    }
+    Ok(due)
+}
+
+/// Called after a command was recorded: start `sync --auto` in the
+/// background if it is time. The prompt doesn't wait for it, and nothing
+/// that goes wrong is shown there; `sync --status` tells.
+pub(crate) fn start_if_due(conn: &Connection, cfg: &Config) {
+    if due(conn, cfg, chrono::Utc::now().timestamp()).is_ok_and(|hosts| !hosts.is_empty()) {
+        let _ = spawn_detached();
+    }
+}
+
+fn spawn_detached() -> anyhow::Result<()> {
+    // Linux names a program that was replaced since it was started, such
+    // as the shell server's, `<path> (deleted)`.
+    let exe = std::env::current_exe().ok().filter(|exe| exe.exists());
+    let mut cmd = Command::new(exe.unwrap_or_else(|| "smarthistory".into()));
+    cmd.args(["sync", "--auto"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `setsid` is async-signal-safe and only affects the
+        // freshly forked child.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    cmd.spawn()?;
+    Ok(())
+}
+
+/// `sync --auto`: sync with the machines that are due, unless another
+/// process is already at it.
+pub(crate) fn sync_due(conn: &Connection, cfg: &Config, opts: &SyncOptions) -> anyhow::Result<()> {
+    let lock = std::fs::File::create(crate::get_db_path().with_file_name("sync.lock"))?;
+    if lock.try_lock().is_err() {
+        return Ok(());
+    }
+    if std::env::var_os(SSH_ENV).is_none_or(|v| v.is_empty()) {
+        // SAFETY: nothing else runs in this process yet.
+        unsafe { std::env::set_var(SSH_ENV, UNATTENDED_SSH) };
+    }
+    for host in due(conn, cfg, chrono::Utc::now().timestamp())? {
+        // The error is kept for `sync --status`.
+        let _ = sync_and_note(conn, &host, opts);
+    }
+    Ok(())
+}
+
+/// `sync --status`, for one machine or for all that are configured or
+/// were synced with before.
+pub(crate) fn print_status(conn: &Connection, host: Option<&str>, cfg: &Config) -> anyhow::Result<()> {
+    let mut hosts: Vec<String> = match host {
+        Some(host) => vec![host.to_string()],
+        None => cfg.sync_hosts.clone(),
+    };
+    if host.is_none() {
+        let known = conn
+            .prepare("SELECT peer FROM sync_peers ORDER BY peer")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        hosts.extend(known.into_iter().filter(|peer| !cfg.sync_hosts.contains(peer)));
+    }
+    if hosts.is_empty() {
+        println!("Never synced, and no machines in sync.hosts.");
+        return Ok(());
+    }
+    match cfg.sync_interval {
+        0 => println!("Automatic sync: off"),
+        minutes => println!("Automatic sync: every {minutes} min while you work"),
+    }
+    for host in hosts {
+        type State = (Option<i64>, Option<i64>, Option<i64>, Option<String>);
+        let state: Option<State> = conn
+            .query_row(
+                "SELECT synced_at, MAX(COALESCE(pulled_until, 0), COALESCE(pushed_until, 0)), tried_at, error \
+                 FROM sync_peers WHERE peer = ?1",
+                [&host],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let (synced, position, tried, error) = state.unwrap_or_default();
+        // The position is all there is from before `synced_at` existed.
+        let last = match synced.or(position.filter(|at| *at > 0)) {
+            Some(at) => format!("last synced {} ({} ago)", crate::util::format_time(at), crate::util::format_diff(at)),
+            None => "not synced yet".to_string(),
+        };
+        println!("{host}: {last}");
+        if let (Some(error), Some(tried)) = (error, tried) {
+            println!("  failed {} ago: {error}", crate::util::format_diff(tried));
+        }
     }
     Ok(())
 }

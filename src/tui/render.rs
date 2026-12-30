@@ -6858,6 +6858,10 @@ fn modern_detail_lines(row: &HistoryRow, cmd_visible: String) -> Vec<Line<'stati
             (format!("{} exit {}", glyphs().failed, row.exit_code), Theme::error())
         };
         push_field(&mut rail, Span::styled(text, style));
+        if let Some(ms) = row.duration_ms {
+            let ran = format!("ran {}", crate::util::format_duration_ms(ms));
+            push_field(&mut rail, Span::styled(ran, Theme::dim()));
+        }
     }
     if !rail.is_empty() {
         lines.push(Line::from(rail));

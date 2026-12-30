@@ -24,6 +24,9 @@ if [[ -n "$_smarthistory_server_socket" ]] \
     && zmodload -F zsh/datetime p:EPOCHSECONDS 2>/dev/null; then
     _smarthistory_server_ok=1
 fi
+# When the running command started, for its duration; 0 when unknown.
+typeset -gF _smarthistory_started=0
+zmodload -F zsh/datetime p:EPOCHREALTIME 2>/dev/null
 # `_smarthistory_server_call <args...>` — send one request to the shell
 # server. Sets `_smarthistory_server_sent` (0 when the socket couldn't be
 # connected to, i.e. nothing was sent), `_smarthistory_server_out` and
@@ -222,11 +225,21 @@ _smarthistory_preexec() {
     # `_smarthistory_osc133_enabled` above and `shellintegration.osc133`
     # in docs/configuration.md.
     [[ "$_smarthistory_osc133_enabled" = "1" ]] && printf '\033]133;C\a'
+    (( ${+EPOCHREALTIME} )) && (( _smarthistory_started = EPOCHREALTIME ))
+    return 0
 }
 # Capture $? in precmd (after the command has finished, before the next
 # prompt) and record both the command and its real exit code.
 _smarthistory_precmd() {
     local exit_code=$?
+    # Before anything else that takes time.
+    local -i took_ms=-1
+    (( _smarthistory_started > 0 )) \
+        && (( took_ms = (EPOCHREALTIME - _smarthistory_started) * 1000 ))
+    local -a took
+    # The clock can have been set back.
+    (( took_ms >= 0 )) && took=(--duration-ms $took_ms)
+    _smarthistory_started=0
     # OSC 133;D;<exit_code> ("command output just ended") — emitted as
     # the very first thing in precmd, before anything else below can
     # run a subshell or otherwise disturb $? or the terminal stream.
@@ -288,7 +301,7 @@ _smarthistory_precmd() {
     local capture=_smarthistory_record
     [[ "$_smarthistory_osc133_enabled" = "1" ]] || capture=_smarthistory_run
     if [ -n "$HERDR_PANE_ID" ]; then
-        $capture capture-herdr "$_smarthistory_cmd" --exit-code $exit_code 2>/dev/null
+        $capture capture-herdr "$_smarthistory_cmd" --exit-code $exit_code $took 2>/dev/null
     # When running inside a tmux session, the full pane is mirrored to
     # ~/.cache/tmux-history/output-${TMUX_PANE}.log. If that file
     # exists, use `smarthistory capture-tmux` to grab the command line
@@ -305,12 +318,12 @@ _smarthistory_precmd() {
         fi
         local tmux_log="$tmux_dir/output-${TMUX_PANE}.log"
         if [ -f "$tmux_log" ]; then
-            $capture capture-tmux "$_smarthistory_cmd" "$tmux_log" --exit-code $exit_code 2>/dev/null
+            $capture capture-tmux "$_smarthistory_cmd" "$tmux_log" --exit-code $exit_code $took 2>/dev/null
         else
-            _smarthistory_record add "$_smarthistory_cmd" --exit-code $exit_code
+            _smarthistory_record add "$_smarthistory_cmd" --exit-code $exit_code $took
         fi
     else
-        _smarthistory_record add "$_smarthistory_cmd" --exit-code $exit_code
+        _smarthistory_record add "$_smarthistory_cmd" --exit-code $exit_code $took
     fi
     # Resolve and publish the current time-tracking project
     # (`prompt.project=on`, see its declaration above) — after
@@ -623,6 +636,8 @@ typeset -gi _smarthistory_complete_history=3
 # (branches, scripts, ...) and gets the others in the background, which
 # takes the shell server; `off` runs nothing (`complete.live=off`).
 typeset -g _smarthistory_complete_live="off"
+# `--no-learn`: keep the order of the specs (`complete.learn=off`).
+typeset -ga _smarthistory_complete_order
 # The background request: its connection, and the line it is for.
 typeset -gi _smarthistory_complete_fd=0
 typeset -g _smarthistory_complete_line=""
@@ -639,6 +654,8 @@ if [[ "$_smarthistory_dropdown_enabled" = "1" \
     (( _smarthistory_server_ok )) \
         && [[ "$(_smarthistory_run config get complete.live 2>/dev/null)" == "on" ]] \
         && _smarthistory_complete_live="cached"
+    [[ "$(_smarthistory_run config get complete.learn 2>/dev/null)" == "off" ]] \
+        && _smarthistory_complete_order=(--no-learn)
     _smarthistory_complete_history=$(_smarthistory_run config get complete.history 2>/dev/null)
 fi
 # How the list is drawn (`dropdown.look`): "box" (the original frame),
@@ -1774,7 +1791,7 @@ _smarthistory_dropdown_rows() {
 _smarthistory_complete_fetch() {
     (( _smarthistory_complete_enabled && $1 > 0 )) || return 0
     [[ "$LBUFFER" == *[^[:space:]][[:space:]]* ]] || return 0
-    local -a args=(--line "$LBUFFER" --limit "$1") words lines fields
+    local -a args=(--line "$LBUFFER" --limit "$1" $_smarthistory_complete_order) words lines fields
     # The command word after the last separator, if it is an alias.
     words=(${(z)LBUFFER})
     local -i at=${words[(I)(;|\||\|\||\|&|&|&&|\()]}

@@ -33,9 +33,28 @@ All notable changes to this project will be documented in this file.
   create-note dialog.
 - `history.ignore=<pattern>` in the config file: commands that match, such as
   `*token=*`, are never recorded, imported or fetched by `sync`.
+- How long each command ran is recorded and shown in the details of the TUI. In
+  `search`, `select` and `list` it is the field `duration` (or `duration_ms`). In
+  bash this needs version 5.
+- `search` and `select` can filter by time (`--since`, `--until`), machine
+  (`--host`), failure (`--failed`) and duration (`--longer-than 30s`), and put the
+  slowest commands first (`--sort slowest`). `host` is a field now.
+- Automatic sync: with `sync.hosts` and `sync.interval` in the config file,
+  machines exchange their history in the background while you work.
+  `smarthistory sync` without a host syncs with all of them, and `sync --status`
+  shows when that last worked. `sync.remotecommand` replaces `--remote-command`.
+- zsh: with `complete.enabled=on`, the subcommands, options and values you use
+  most come first. `complete.learn=off` keeps the order of the specs.
+- `import-zsh` and `import-bash` import the history files of the shells.
 
 ### Changed
 
+- `sync` also deletes: an entry or a comment that is deleted on one machine is
+  deleted on the others, and an old copy no longer brings it back. Only a hash of
+  what was deleted is kept. `prune` still concerns only its own machine. All
+  machines need this version. `import --restore-deleted` brings deleted entries
+  back from a backup.
+- `import-atuin` takes over durations, and `sync` sends what it imported.
 - Rex: switching to a pane or session on another host is faster. It opened up to
   four ssh connections in sequence and took a snapshot of the whole host; now one
   script does everything over one connection.
@@ -83,6 +102,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Deleting several entries at once in the TUI left their captured output in the
+  database, where a later command could show it as its own.
 - `smarthistory --help` described `shell-server` as the web dashboard and didn't
   describe `serve`.
 - Captured output, describe and question views: `End` and `Down` stopped two lines
