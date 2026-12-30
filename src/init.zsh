@@ -30,10 +30,21 @@ fi
 # broken or timed-out reply after the request was sent returns 1 with
 # `_smarthistory_server_sent=1`, so callers never re-run the command
 # (no double `add`).
+#
+# Waits for a pending `_smarthistory_record` first, so the answer
+# includes the last command. Set `_smarthistory_server_nowait=1` where
+# that doesn't matter.
+_smarthistory_server_nowait=0
 _smarthistory_server_call() {
+    (( _smarthistory_server_nowait )) || _smarthistory_record_wait
+    _smarthistory_server_send "$@" || return 1
+    _smarthistory_server_receive $_smarthistory_server_fd 10
+}
+# Send a request and leave the connection open in
+# `_smarthistory_server_fd` for `_smarthistory_server_receive`.
+_smarthistory_server_send() {
     emulate -L zsh
-    # Byte semantics for `${#req}` / `${body[a,b]}` — the response
-    # header's lengths are byte counts.
+    # Byte semantics for `${#req}`.
     setopt no_multibyte
     _smarthistory_server_sent=0
     _smarthistory_server_out=
@@ -41,9 +52,10 @@ _smarthistory_server_call() {
     (( _smarthistory_server_ok )) || return 1
     zsocket "$_smarthistory_server_socket" 2>/dev/null || return 1
     _smarthistory_server_sent=1
-    local -i fd=$REPLY written=0 n out_len err_len
-    local k req buf chunk header body
-    local -a fields hdr
+    _smarthistory_server_fd=$REPLY
+    local -i written=0 n
+    local k req
+    local -a fields
     fields=(SH1 RUN "C$PWD")
     for k in ${(k)parameters[(R)*export*]}; do
         fields+=("E$k=${(P)k}")
@@ -53,14 +65,25 @@ _smarthistory_server_call() {
     done
     req="${(pj:\0:)fields}"$'\0\0'
     while (( written < ${#req} )); do
-        syswrite -c n -o $fd -- "${req:$written}" || break
+        if ! syswrite -c n -o $_smarthistory_server_fd -- "${req:$written}"; then
+            exec {_smarthistory_server_fd}>&-
+            return 1
+        fi
         (( written += n ))
     done
-    if (( written == ${#req} )); then
-        while sysread -i $fd -t 10 chunk; do
-            buf+=$chunk
-        done
-    fi
+}
+# `_smarthistory_server_receive <fd> <timeout>` — read the reply and
+# close the connection.
+_smarthistory_server_receive() {
+    emulate -L zsh
+    # The response header's lengths are byte counts.
+    setopt no_multibyte
+    local -i fd=$1 out_len err_len
+    local buf chunk header body
+    local -a hdr
+    while sysread -i $fd -t $2 chunk; do
+        buf+=$chunk
+    done
     exec {fd}>&-
     header=${buf%%$'\n'*}
     [[ "$buf" == *$'\n'* && "$header" == "SH1 "* ]] || return 1
@@ -70,6 +93,32 @@ _smarthistory_server_call() {
     _smarthistory_server_out=${body[1,out_len]}
     (( err_len )) && _smarthistory_server_err=${body[out_len+1,-1]}
     return ${hdr[2]}
+}
+# `_smarthistory_record <args...>` — run a command that records the last
+# command line, without making the prompt wait for the disk (or, for
+# `capture-*`, for the pane's output). The server finishes it even if
+# this shell exits. Without a server it runs right here.
+_smarthistory_record_fd=0
+_smarthistory_record_error=
+_smarthistory_record() {
+    _smarthistory_record_wait
+    if _smarthistory_server_send "$@"; then
+        _smarthistory_record_fd=$_smarthistory_server_fd
+    elif (( ! _smarthistory_server_sent )); then
+        command smarthistory "$@"
+    fi
+}
+# Wait until the last `_smarthistory_record` is done. Usually it is long
+# since. An error message is kept for the next prompt, because this also
+# runs while a line is being edited.
+_smarthistory_record_wait() {
+    (( _smarthistory_record_fd )) || return 0
+    local fd=$_smarthistory_record_fd
+    _smarthistory_record_fd=0
+    _smarthistory_server_err=
+    _smarthistory_server_receive $fd 2
+    _smarthistory_record_error+=$_smarthistory_server_err
+    return 0
 }
 # `_smarthistory_run <args...>` — drop-in for `smarthistory <args...>`
 # (same stdout, stderr and exit status), served by the shell server
@@ -131,6 +180,9 @@ _smarthistory_reply_field2() {
 # $? still reflects the previous command, so we must NOT read it here).
 _smarthistory_preexec() {
     _smarthistory_cmd="$1"
+    # The command may read the history, and its output must not get into
+    # the capture of the previous one.
+    _smarthistory_record_wait
     # OSC 133;C ("command output is about to begin") — an exact,
     # unambiguous replacement for the `find_command_line` text
     # heuristic `capture-tmux`/`capture-herdr` otherwise fall back to.
@@ -159,6 +211,10 @@ _smarthistory_precmd() {
     # accepted, Ctrl-C aborted, or a bare empty Enter) must not carry
     # over. See `_smarthistory_dropdown_suppressed`'s declaration.
     _smarthistory_dropdown_suppressed=0
+    if [[ -n "$_smarthistory_record_error" ]]; then
+        print -rnu2 -- "$_smarthistory_record_error"
+        _smarthistory_record_error=
+    fi
     # Skip empty command lines (e.g. bare Enter presses).
     [ -n "$_smarthistory_cmd" ] || return 0
     # Skip space-prefixed command lines. Zsh's
@@ -194,8 +250,14 @@ _smarthistory_precmd() {
     # When running inside a herdr workspace pane, read the
     # pane scrollback via `herdr pane read` and extract
     # the command line + output automatically.
+    #
+    # Both captures only run behind the prompt when the OSC 133 markers
+    # tell them where the output ends; otherwise the new prompt could
+    # be captured with it.
+    local capture=_smarthistory_record
+    [[ "$_smarthistory_osc133_enabled" = "1" ]] || capture=_smarthistory_run
     if [ -n "$HERDR_PANE_ID" ]; then
-        _smarthistory_run capture-herdr "$_smarthistory_cmd" --exit-code $exit_code 2>/dev/null
+        $capture capture-herdr "$_smarthistory_cmd" --exit-code $exit_code 2>/dev/null
     # When running inside a tmux session, the full pane is mirrored to
     # ~/.cache/tmux-history/output-${TMUX_PANE}.log. If that file
     # exists, use `smarthistory capture-tmux` to grab the command line
@@ -212,12 +274,12 @@ _smarthistory_precmd() {
         fi
         local tmux_log="$tmux_dir/output-${TMUX_PANE}.log"
         if [ -f "$tmux_log" ]; then
-            _smarthistory_run capture-tmux "$_smarthistory_cmd" "$tmux_log" --exit-code $exit_code 2>/dev/null
+            $capture capture-tmux "$_smarthistory_cmd" "$tmux_log" --exit-code $exit_code 2>/dev/null
         else
-            _smarthistory_run add "$_smarthistory_cmd" --exit-code $exit_code
+            _smarthistory_record add "$_smarthistory_cmd" --exit-code $exit_code
         fi
     else
-        _smarthistory_run add "$_smarthistory_cmd" --exit-code $exit_code
+        _smarthistory_record add "$_smarthistory_cmd" --exit-code $exit_code
     fi
     # Resolve and publish the current time-tracking project
     # (`prompt.project=on`, see its declaration above) — after
@@ -307,6 +369,7 @@ add-zsh-hook chpwd _smarthistory_chpwd
 # with `-` (e.g. `-l`) isn't misread as a flag.
 _smarthistory_select() {
     local selected rc
+    _smarthistory_record_wait
     if [[ -n "$BUFFER" ]]; then
         selected=$(smarthistory tui -- "$BUFFER")
     else
@@ -2253,7 +2316,7 @@ _smarthistory_dropdown_render() {
             dir)    args+=(--directory "$PWD") ;;
             global) ;;
         esac
-        _smarthistory_capture search "${args[@]}"
+        _smarthistory_server_nowait=1 _smarthistory_capture search "${args[@]}"
         raw=$REPLY
     fi
     local -a _sm_dropdown_lines

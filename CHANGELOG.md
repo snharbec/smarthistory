@@ -19,6 +19,13 @@ All notable changes to this project will be documented in this file.
   file no longer reads all of it ten times a second.
 - Deleting characters no longer runs the search twice in prefix modes.
 - zsh: the first `Up` on a long history is faster.
+- zsh: the prompt no longer waits for the last command to be recorded. The shell
+  server does it in the background, and the next history lookup or command waits
+  for it if needed. With `shellintegration.osc133=off`, output capture still runs
+  before the prompt.
+- tmux output capture searches the last 16 MiB of the pane's log instead of all
+  of it, and waits at most 0.2 s (was 0.5 s, longer on big logs) when the command
+  isn't there.
 
 ### Added
 
@@ -36,6 +43,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- tmux output capture stored nothing once the pane's log contained invalid UTF-8.
+- Output capture gives up after 1.5 s when `herdr` doesn't answer. It used to wait
+  without a limit.
 - Rex: jumping to a pane on a slow host could fail with "rex block … not found",
   because looking it up gave up after 2 s.
 - `;` and `*`: opening a worktree whose pane had changed into a subdirectory

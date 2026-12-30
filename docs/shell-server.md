@@ -52,6 +52,13 @@ shell's working directory and exported environment, so it behaves exactly
 like an exec: the config and database are read anew on every call, and the
 output, error messages, and exit status are identical.
 
+Recording a finished command (`add`, `capture-*`) doesn't hold up the prompt: the
+snippet sends the request and collects the reply later. The next request, the
+next command and `Ctrl-R` wait for it first, so a lookup always includes the
+last command. Only the dropdown's search while typing doesn't wait. If recording
+fails, the error is shown at the following prompt. Without a server the prompt
+waits, as it does in bash.
+
 ## Background multiplexer monitor
 
 The server also forks one long-lived child, the **monitor**
