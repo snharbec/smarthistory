@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Added
+
+- zsh: `dropdown.look=plain` and `dropdown.look=card` draw the live dropdown and
+  the `Up` / `Down` box without a frame, or with a title and the position in the
+  list. With them, `dropdown.hints` adds a line of key hints, `dropdown.icons`
+  chooses the row icons and `dropdown.panel=tint` adds a background.
+- zsh: `dropdown.limit=auto` sizes the live dropdown to the terminal.
+
 ### Changed
 
 - Rex: switching to a pane or session on another host is faster. It opened up to

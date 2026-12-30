@@ -588,7 +588,7 @@ typeset -g _smarthistory_autosuggest_text=""
 if [[ "$(_smarthistory_run config get dropdown.enabled 2>/dev/null)" == "on" ]]; then
     _smarthistory_dropdown_enabled="1"
     _smarthistory_dropdown_limit_raw=$(_smarthistory_run config get dropdown.limit 2>/dev/null)
-    [[ "$_smarthistory_dropdown_limit_raw" == <-> ]] && _smarthistory_dropdown_limit=$_smarthistory_dropdown_limit_raw
+    [[ "$_smarthistory_dropdown_limit_raw" == (<->|auto) ]] && _smarthistory_dropdown_limit=$_smarthistory_dropdown_limit_raw
     _smarthistory_dropdown_minchars_raw=$(_smarthistory_run config get dropdown.minchars 2>/dev/null)
     [[ "$_smarthistory_dropdown_minchars_raw" == <-> ]] && _smarthistory_dropdown_minchars=$_smarthistory_dropdown_minchars_raw
     unset _smarthistory_dropdown_limit_raw _smarthistory_dropdown_minchars_raw
@@ -610,6 +610,37 @@ fi
 typeset -g _smarthistory_history_above=0
 [[ "$(_smarthistory_run config get dropdown.historyposition 2>/dev/null)" == "above" ]] \
     && _smarthistory_history_above=1
+# How the list is drawn (`dropdown.look`): "box" (the original frame),
+# "plain" (no frame) or "card" (a frame with a title and a count), the
+# latter two by `_smarthistory_list_paint`. Hints, icons and panel only
+# apply to those two. Read here because, like the position above, the
+# look also applies to the history box when the dropdown is off.
+typeset -g _smarthistory_dropdown_look="box"
+typeset -g _smarthistory_dropdown_hints=0
+typeset -g _smarthistory_dropdown_icons="ascii"
+typeset -g _smarthistory_dropdown_panel="none"
+# First visible row (0-based) of a list that is longer than the screen
+# has room for.
+typeset -gi _smarthistory_dropdown_top=0
+case "$(_smarthistory_run config get dropdown.look 2>/dev/null)" in
+    plain) _smarthistory_dropdown_look="plain" ;;
+    card)  _smarthistory_dropdown_look="card" ;;
+esac
+if [[ "$_smarthistory_dropdown_look" != "box" ]]; then
+    [[ "$(_smarthistory_run config get dropdown.hints 2>/dev/null)" == "on" ]] \
+        && _smarthistory_dropdown_hints=1
+    case "$(_smarthistory_run config get dropdown.icons 2>/dev/null)" in
+        unicode) _smarthistory_dropdown_icons="unicode" ;;
+        nerd)    _smarthistory_dropdown_icons="nerd" ;;
+        none)    _smarthistory_dropdown_icons="none" ;;
+    esac
+    [[ "$(_smarthistory_run config get dropdown.panel 2>/dev/null)" == "tint" ]] \
+        && _smarthistory_dropdown_panel="tint"
+    # The frame and the ellipsis follow `dropdown.boxchars`, which the
+    # block above only reads when the dropdown is on.
+    [[ "$(_smarthistory_run config get dropdown.boxchars 2>/dev/null)" == "unicode" ]] \
+        && _smarthistory_boxchars="unicode"
+fi
 # zle has no "text above the prompt" slot, so the box is drawn by
 # temporarily prepending it to PROMPT (see `_smarthistory_prompt_box_show`).
 # `_saved_prompt` is the user's own prompt, `_box_prompt` the PROMPT we
@@ -1399,6 +1430,9 @@ typeset -g _smarthistory_dropdown_hl_error="fg=1"    # red fallback
 # itself uses for secondary/de-emphasized text, and the same visual
 # convention zsh-autosuggestions uses for its own suggestion text.
 typeset -g _smarthistory_dropdown_hl_dim="fg=8"  # bright-black/gray fallback
+# Background behind the list for `dropdown.panel=tint`. Empty without a
+# theme that has RGB colors: `config get palette` then has no `panel`.
+typeset -g _smarthistory_dropdown_hl_panel=""
 # `bat --theme` argument for the `dropdown.highlight` feature —
 # "dark" or "light", matching `bg`'s perceived brightness the exact
 # way `highlight_with_bat`'s `bat_theme_arg()` does (Rust side, used
@@ -1534,6 +1568,10 @@ if [[ "$_smarthistory_dropdown_enabled" = "1" ]]; then
                     [[ -n "$_hlspec" ]] && _smarthistory_dropdown_hl_dim=$_hlspec
                     unset _hlspec
                     ;;
+                panel)
+                    [[ "$_smarthistory_dropdown_panel" == "tint" ]] && (( _smarthistory_dropdown_color_ok )) \
+                        && _smarthistory_dropdown_hl_panel=$(_smarthistory_color_to_hlspec "$_smarthistory_dropdown_palette_value" bg)
+                    ;;
                 fg)
                     # Text colour for the selected-row band. Comes
                     # from the theme's own `fg` so the band stays
@@ -1590,6 +1628,360 @@ if [[ "$_smarthistory_dropdown_enabled" = "1" ]]; then
     unset _sm_dropdown_xtrace_was
 fi
 
+# Shadow/ghost text: when a candidate is actually highlighted
+# (`chosen == 1`, i.e. the user has navigated to a specific row
+# via Up/Down rather than just seeing the fresh
+# unhighlighted box), show its not-yet-typed remainder inline
+# right after the cursor, dimmed — the same POSTDISPLAY mechanism
+# and visual convention zsh-autosuggestions itself uses, so it
+# reads as a live preview of what accepting this candidate would
+# produce (Right-arrow / Ctrl-E / Enter already commit exactly
+# this text via `_smarthistory_dropdown_commit`, unchanged by
+# this feature — it's purely an additional rendering, not a new
+# accept path). `\n`/`\r` are marker-substituted the same
+# way candidate rows already are (`; `), so a multi-line
+# candidate's ghost text can't desync the box's own
+# newline-counted layout that follows it in `out`.
+#
+# With `autosuggest.enabled=on` and no row highlighted, the ghost
+# text is the autosuggestion instead: the first candidate that
+# extends the typed line (`_smarthistory_autosuggest_pick`), which
+# Right / Ctrl-E / End / Alt-F then accept (see
+# `_smarthistory_autosuggest_accept`). Never on an empty line.
+# Sets REPLY to the text, empty for none.
+_smarthistory_dropdown_ghost() {
+    local _sm_ghost_text=""
+    if (( _smarthistory_dropdown_chosen == 1 )); then
+        local _sm_ghost_raw=${_smarthistory_dropdown_candidates[$((_smarthistory_dropdown_selected+1))]}
+        _smarthistory_unescape "$_sm_ghost_raw"
+        local _sm_ghost_full=$REPLY
+        _sm_ghost_full=${_sm_ghost_full//$'\n'/'; '}
+        _sm_ghost_full=${_sm_ghost_full//$'\r'/}
+        if [[ "$_sm_ghost_full" == "$BUFFER"* ]]; then
+            _sm_ghost_text=${_sm_ghost_full#$BUFFER}
+        fi
+    elif [[ "$_smarthistory_autosuggest_enabled" = "1" ]] && (( $#BUFFER > 0 )) \
+        && _smarthistory_autosuggest_pick "${_smarthistory_dropdown_candidates[@]}"; then
+        _sm_ghost_text=$REPLY
+        _smarthistory_autosuggest_text=$REPLY
+    fi
+    REPLY=$_sm_ghost_text
+}
+
+# Splice the collected spans into `region_highlight`, shifted by
+# `$#BUFFER` (POSTDISPLAY starts right after BUFFER — see
+# zshzle(1) on region_highlight offsets). Prune this widget's
+# own previous entries first so repainting doesn't accumulate
+# stale spans; entries belonging to $BUFFER itself (e.g. a
+# syntax-highlighting plugin's own region_highlight use) are
+# never touched — see `_smarthistory_dropdown_hl_prune`.
+#
+# Works on the caller's `out` (the text after the cursor) and `_hl` (its
+# spans, as "start end spec").
+_smarthistory_dropdown_splice() {
+    local -a _parts
+    local _entry
+    # `dropdown.historyposition=above`: the history box goes into the
+    # prompt instead; POSTDISPLAY keeps only the (ghost-text) first line.
+    if (( _smarthistory_history_above )) && [[ "$_smarthistory_dropdown_active_kind" == "history" ]]; then
+        local _sm_ghost_line=${out%%$'\n'*}
+        _smarthistory_hl_to_prompt "${out#*$'\n'}" $(( $#_sm_ghost_line + 1 )) "${_hl[@]}"
+        _smarthistory_prompt_box_show "$REPLY"
+        out=$_sm_ghost_line
+        _hl=()
+    else
+        _smarthistory_prompt_box_hide
+    fi
+    _smarthistory_dropdown_hl_prune
+    if (( ${#_hl} > 0 )); then
+        local base=$#BUFFER
+        for _entry in "${_hl[@]}"; do
+            _parts=(${=_entry})
+            region_highlight+=("$((base + _parts[1])) $((base + _parts[2])) ${_parts[3]}")
+        done
+    fi
+    POSTDISPLAY="$out"
+}
+
+# Draw the list in the `plain` or `card` look. Same state and same
+# mechanism as the box in `_smarthistory_dropdown_paint`, which calls this
+# and has already set the accent for predictions:
+#
+#   plain:  + git status        5m      card:  +- History (dir) --- 1/3 -+
+#           x git stahs         2h             | + git status        5m |
+#           Up/Down select     1/3             +- Up/Down select -------+
+#
+# A list that is too long for the screen scrolls with the selection.
+_smarthistory_list_paint() {
+    local -i n=${#_smarthistory_dropdown_candidates}
+    local -i card=0 chrome=0 rows i idx
+    if [[ "$_smarthistory_dropdown_look" == "card" ]]; then
+        card=1 chrome=2
+    elif (( _smarthistory_dropdown_hints )); then
+        chrome=1
+    fi
+    if (( n == 0 )); then
+        POSTDISPLAY=""
+        _smarthistory_prompt_box_hide
+        _smarthistory_dropdown_hl_prune
+        return
+    fi
+    # Leaves the prompt and a few lines above it on the screen.
+    rows=$(( LINES - 4 - chrome ))
+    (( rows < 1 )) && rows=1
+    (( rows > n )) && rows=n
+    # The first visible row: moves only as far as the selection needs.
+    local -i top=_smarthistory_dropdown_top sel=-1
+    (( _smarthistory_dropdown_chosen )) && sel=_smarthistory_dropdown_selected
+    (( sel >= 0 && sel < top )) && top=sel
+    (( sel >= top + rows )) && top=$(( sel - rows + 1 ))
+    (( top > n - rows )) && top=$(( n - rows ))
+    (( top < 0 )) && top=0
+    _smarthistory_dropdown_top=top
+
+    # Never the last column: some terminals wrap there.
+    local -i width=$(( COLUMNS > 21 ? COLUMNS - 1 : 20 ))
+    local -i inner=$(( width - 2 * card ))
+    local tl tr bl br rule side more keys_move key_tab key_enter key_esc
+    if [[ "$_smarthistory_boxchars" == "unicode" ]]; then
+        tl="╭" tr="╮" bl="╰" br="╯" rule="─" side="│" more="…"
+        keys_move="↑↓" key_tab="⇥" key_enter="↵" key_esc="esc"
+    else
+        tl="+" tr="+" bl="+" br="+" rule="-" side="|" more="~"
+        keys_move="Up/Down" key_tab="Tab" key_enter="Enter" key_esc="Esc"
+    fi
+
+    local out="" REPLY
+    local -a _hl
+    local -i at
+    local accent=$_smarthistory_dropdown_hl_accent dim=$_smarthistory_dropdown_hl_dim
+    local panel=$_smarthistory_dropdown_hl_panel
+    local sel_bg=$_smarthistory_dropdown_hl_sel_bg
+    # The background goes into every spec: a later spec with a color
+    # replaces both colors of an earlier one (see `band_spec` above).
+    local on_panel=${panel:+,$panel} on_band=${sel_bg:+,$sel_bg}
+    local band=${sel_bg}${sel_bg:+${_smarthistory_dropdown_hl_sel_fg:+,}}${_smarthistory_dropdown_hl_sel_fg}
+    _smarthistory_dropdown_ghost
+    out=$REPLY
+    [[ -n "$out" && -n "$dim" ]] && _hl+=("0 $#out $dim")
+
+    # Position: in the whole walk for the history and prediction boxes,
+    # whose candidates are only the few rows around the selection.
+    local count=$n title="History (${_smarthistory_mode})"
+    (( sel >= 0 )) && count="$(( sel + 1 ))/$n"
+    case "$_smarthistory_dropdown_active_kind" in
+        history)
+            count="${_smarthistory_index}/${#_smarthistory_lines}"
+            (( _smarthistory_partial )) && count+="+"
+            ;;
+        predict)
+            title="Next"
+            (( sel >= 0 && ${#_smarthistory_prediction_lines} )) \
+                && count="${_smarthistory_prediction_index}/${#_smarthistory_prediction_lines}"
+            ;;
+    esac
+    # Only keys that do something right now. Tab and Enter take a row
+    # once one is selected; Esc closes the live dropdown only.
+    local -a hints=()
+    if (( _smarthistory_dropdown_hints )); then
+        if (( sel >= 0 )); then
+            hints=("$keys_move" move)
+            [[ "$_smarthistory_dropdown_enabled" = "1" && "$_smarthistory_dropdown_active_kind" != "history" ]] \
+                && hints+=("$key_tab" insert)
+            hints+=("$key_enter" run)
+        else
+            hints=("$keys_move" select)
+        fi
+        [[ "$_smarthistory_dropdown_enabled" = "1" ]] && hints+=("$key_esc" close)
+    fi
+
+    if (( card )); then
+        out+=$'\n'
+        _smarthistory_list_edge "$tl" "$tr" "$title" "$count"
+    fi
+
+    # Age column, as wide as the widest age shown.
+    local -i age_width=0
+    for (( i = 0; i < rows; i++ )); do
+        idx=$(( top + i + 1 ))
+        (( ${#_smarthistory_dropdown_meta[idx]} > age_width )) && age_width=${#_smarthistory_dropdown_meta[idx]}
+    done
+    # Space, caret, icon and space before the text; one space after it.
+    local -i lead=4 room shown start row_start text_width hit
+    [[ "$_smarthistory_dropdown_icons" == "none" ]] && lead=2
+    room=$(( inner - lead - 1 ))
+    (( age_width )) && room=$(( room - age_width - 2 ))
+    (( room < 4 )) && room=4 age_width=0
+    local text raw icon icon_spec caret on base needle=${(L)LBUFFER} lower word span
+    local -a parts
+    for (( i = 0; i < rows; i++ )); do
+        idx=$(( top + i + 1 ))
+        out+=$'\n'
+        row_start=$#out
+        if (( idx - 1 == sel )); then
+            on=$on_band base=$band caret=" "
+            # Without colors there is no band to show the selection.
+            [[ -z "$band" ]] && caret=">"
+        else
+            on=$on_panel base=$panel caret=" "
+        fi
+        if (( card )); then
+            out+=$side
+            [[ -n "$accent" ]] && _hl+=("$row_start $#out $accent$on_panel")
+        fi
+        at=$#out
+        raw=${_smarthistory_dropdown_candidates[idx]}
+        _smarthistory_unescape "$raw"
+        text=${REPLY//$'\n'/; }
+        # One column each, so the highlight offsets stay valid.
+        text=${text//[[:cntrl:]]/ }
+        shown=$#text
+        if (( ${(m)#text} > room )); then
+            # Drop whole characters: a wide one may not fit exactly.
+            text=${text[1,room-1]}
+            while (( ${(m)#text} > room - 1 )); do text=${text[1,-2]}; done
+            shown=$#text
+            text+=$more
+        fi
+        text_width=${(m)#text}
+        _smarthistory_list_icon "${_smarthistory_dropdown_exit[idx]:-}"
+        icon=$REPLY
+        case "${_smarthistory_dropdown_exit[idx]:-}" in
+            0)  icon_spec=$_smarthistory_dropdown_hl_success ;;
+            "") icon_spec=$dim ;;
+            *)  icon_spec=$_smarthistory_dropdown_hl_error ;;
+        esac
+        if (( lead == 4 )); then
+            out+="$caret$icon  "
+        else
+            out+="$caret "
+        fi
+        start=$#out
+        out+=$text${(l:room-text_width:: :)}
+        if (( age_width )); then
+            out+="  ${(l:age_width:: :)_smarthistory_dropdown_meta[idx]}"
+        fi
+        out+=" "
+        # Whole row first, then the parts on top of it.
+        [[ -n "$base" ]] && _hl+=("$at $#out $base")
+        (( lead == 4 )) && [[ -n "$icon_spec" ]] && _hl+=("$((at + 1)) $((at + 2)) $icon_spec$on")
+        (( age_width )) && [[ -n "$dim" ]] && (( idx - 1 != sel )) \
+            && _hl+=("$(( $#out - 1 - age_width )) $(( $#out - 1 )) $dim$on")
+        if (( idx - 1 == sel )); then
+            _hl+=("$start $((start + shown)) bold")
+        elif [[ "$_smarthistory_dropdown_highlight_enabled" = "1" && "$raw" == "${text[1,shown]}"* ]]; then
+            # The spans describe the raw text, which the row starts with.
+            for span in "${(@f)_smarthistory_dropdown_hl_spans[idx]:-}"; do
+                parts=(${=span})
+                (( $#parts == 3 && parts[1] < shown )) || continue
+                (( parts[2] > shown )) && parts[2]=$shown
+                _hl+=("$((start + parts[1])) $((start + parts[2])) ${parts[3]}$on")
+            done
+            word=${raw%%[[:space:]]*}
+            if [[ -n "$word" ]] && (( $#word <= shown )); then
+                _smarthistory_command_validity_hlspec "$word"
+                [[ -n "$REPLY" ]] && _hl+=("$start $((start + $#word)) $REPLY$on")
+            fi
+        fi
+        # What was typed, where the row matches it.
+        if [[ "$_smarthistory_dropdown_active_kind" == "search" && -n "$needle" ]]; then
+            lower=${(L)text[1,shown]}
+            if [[ "$lower" == *"$needle"* ]]; then
+                hit=${#lower%%"$needle"*}
+                _hl+=("$((start + hit)) $((start + hit + $#needle)) ${accent:+$accent$on,}bold")
+            fi
+        fi
+        if (( card )); then
+            at=$#out
+            out+=$side
+            [[ -n "$accent" ]] && _hl+=("$at $#out $accent$on_panel")
+        fi
+    done
+
+    if (( card )); then
+        out+=$'\n'
+        _smarthistory_list_edge "$bl" "$br" "" "" "${hints[@]}"
+    elif (( _smarthistory_dropdown_hints )); then
+        out+=$'\n'
+        row_start=$#out
+        out+=" "
+        _smarthistory_list_hints $(( width - $#count - 4 )) "${hints[@]}"
+        text_width=$(( $#out - row_start ))
+        out+="${(l:width-text_width-$#count-1:: :)}$count "
+        # First, so that the keys painted above stay on top.
+        [[ -n "$dim$panel" ]] && _hl=("$row_start $#out ${dim:-$panel}${dim:+$on_panel}" "${_hl[@]}")
+    fi
+    _smarthistory_dropdown_splice
+}
+
+# The icon for a row with the exit status `$1` (empty: unknown), in REPLY.
+_smarthistory_list_icon() {
+    case "$_smarthistory_dropdown_icons:$1" in
+        none:*)    REPLY="" ;;
+        ascii:0)   REPLY="+" ;;
+        ascii:)    REPLY=" " ;;
+        ascii:*)   REPLY="x" ;;
+        unicode:0) REPLY="✓" ;;
+        unicode:)  REPLY="·" ;;
+        unicode:*) REPLY="✗" ;;
+        # check, clock and cross
+        nerd:0)    REPLY=$'\uf00c' ;;
+        nerd:)     REPLY=$'\uf017' ;;
+        nerd:*)    REPLY=$'\uf00d' ;;
+    esac
+}
+
+# Append as many of the key hints `$2...` (key, action, key, action, ...)
+# to the caller's `out` as fit into `$1` columns.
+_smarthistory_list_hints() {
+    local -i left=$1
+    shift
+    local key action gap=""
+    for key action in "$@"; do
+        (( left -= $#gap + $#key + 1 + $#action ))
+        (( left < 0 )) && return
+        out+=$gap
+        _hl+=("$#out $(( $#out + $#key )) ${_smarthistory_dropdown_hl_sel_fg:+$_smarthistory_dropdown_hl_sel_fg$on_panel,}bold")
+        out+="$key $action"
+        gap="   "
+    done
+}
+
+# Append a frame line to the caller's `out`: corners `$1` and `$2`, the
+# title `$3` on the left, `$4` on the right, or key hints `$5...`.
+_smarthistory_list_edge() {
+    local left=$1 right=$2 title=$3 count=$4
+    shift 4
+    local -i from=$#out used at spans=$#_hl
+    out+="$left$rule"
+    if [[ -n "$title" ]] && (( $#title + $#count + 10 <= width )); then
+        at=$(( $#out + 1 ))
+        out+=" $title "
+        _hl+=("$at $(( at + $#title )) ${_smarthistory_dropdown_hl_sel_fg:+$_smarthistory_dropdown_hl_sel_fg$on_panel,}bold")
+    fi
+    if (( $# )); then
+        out+=" "
+        _smarthistory_list_hints $(( width - 6 )) "$@"
+        out+=" "
+    fi
+    used=$(( $#out - from + 2 ))
+    if [[ -n "$count" ]] && (( used + $#count + 2 <= width )); then
+        (( used += $#count + 2 ))
+    else
+        count=""
+    fi
+    while (( used++ < width )); do out+=$rule; done
+    if [[ -n "$count" ]]; then
+        at=$(( $#out + 1 ))
+        out+=" $count "
+        [[ -n "$dim" ]] && _hl+=("$at $(( at + $#count )) $dim$on_panel")
+    fi
+    out+="$rule$right"
+    # The frame's own color goes under the title and the hints.
+    [[ -n "$accent$panel" ]] \
+        && _hl[spans+1,spans]=("$from $#out ${accent:-$panel}${accent:+$on_panel}")
+}
+
 # Redraw POSTDISPLAY from the current `_smarthistory_dropdown_candidates`
 # / `_smarthistory_dropdown_selected` state, WITHOUT re-querying the DB
 # (used by Up/Down to move the selection, and after any state change
@@ -1621,6 +2013,11 @@ _smarthistory_dropdown_paint() {
     # need its own manual restore either).
     if [[ "$_smarthistory_dropdown_active_kind" == "predict" ]]; then
         local _smarthistory_dropdown_hl_accent=$_smarthistory_dropdown_hl_warning
+    fi
+    if [[ "$_smarthistory_dropdown_look" != "box" ]]; then
+        _smarthistory_list_paint
+        [[ "$_sm_dropdown_xtrace_was" == "on" ]] && setopt XTRACE
+        return
     fi
     local -a rows
     local raw c marker exit_char row i=0
@@ -1858,43 +2255,9 @@ _smarthistory_dropdown_paint() {
     # right after both.
     local matchlen=$#LBUFFER
     local -r marker_len=4
-    # Shadow/ghost text: when a candidate is actually highlighted
-    # (`chosen == 1`, i.e. the user has navigated to a specific row
-    # via Up/Down rather than just seeing the fresh
-    # unhighlighted box), show its not-yet-typed remainder inline
-    # right after the cursor, dimmed — the same POSTDISPLAY mechanism
-    # and visual convention zsh-autosuggestions itself uses, so it
-    # reads as a live preview of what accepting this candidate would
-    # produce (Right-arrow / Ctrl-E / Enter already commit exactly
-    # this text via `_smarthistory_dropdown_commit`, unchanged by
-    # this feature — it's purely an additional rendering, not a new
-    # accept path). `\n`/`\r` are marker-substituted the same
-    # way candidate rows already are (`; `), so a multi-line
-    # candidate's ghost text can't desync the box's own
-    # newline-counted layout that follows it in `out`.
-    #
-    # With `autosuggest.enabled=on` and no row highlighted, the ghost
-    # text is the autosuggestion instead: the first candidate that
-    # extends the typed line (`_smarthistory_autosuggest_pick`), which
-    # Right / Ctrl-E / End / Alt-F then accept (see
-    # `_smarthistory_autosuggest_accept`). Never on an empty line.
     local out=""
-    local _sm_ghost_text=""
-    if (( _smarthistory_dropdown_chosen == 1 )); then
-        local _sm_ghost_raw=${_smarthistory_dropdown_candidates[$((_smarthistory_dropdown_selected+1))]}
-        _smarthistory_unescape "$_sm_ghost_raw"
-        local _sm_ghost_full=$REPLY
-        _sm_ghost_full=${_sm_ghost_full//$'\n'/'; '}
-        _sm_ghost_full=${_sm_ghost_full//$'\r'/}
-        if [[ "$_sm_ghost_full" == "$BUFFER"* ]]; then
-            _sm_ghost_text=${_sm_ghost_full#$BUFFER}
-        fi
-        unset _sm_ghost_raw _sm_ghost_full
-    elif [[ "$_smarthistory_autosuggest_enabled" = "1" ]] && (( $#BUFFER > 0 )) \
-        && _smarthistory_autosuggest_pick "${_smarthistory_dropdown_candidates[@]}"; then
-        _sm_ghost_text=$REPLY
-        _smarthistory_autosuggest_text=$REPLY
-    fi
+    _smarthistory_dropdown_ghost
+    local _sm_ghost_text=$REPLY
     if [[ -n "$_sm_ghost_text" ]]; then
         if [[ -n "$_smarthistory_dropdown_hl_dim" ]]; then
             _hl_start=$#out
@@ -2147,33 +2510,7 @@ _smarthistory_dropdown_paint() {
     else
         out+="${corner_bl}${hr_fill}${hr}${hr_fill}${corner_br}"
     fi
-    # Splice the collected spans into `region_highlight`, shifted by
-    # `$#BUFFER` (POSTDISPLAY starts right after BUFFER — see
-    # zshzle(1) on region_highlight offsets). Prune this widget's
-    # own previous entries first so repainting doesn't accumulate
-    # stale spans; entries belonging to $BUFFER itself (e.g. a
-    # syntax-highlighting plugin's own region_highlight use) are
-    # never touched — see `_smarthistory_dropdown_hl_prune`.
-    # `dropdown.historyposition=above`: the history box goes into the
-    # prompt instead; POSTDISPLAY keeps only the (ghost-text) first line.
-    if (( _smarthistory_history_above )) && [[ "$_smarthistory_dropdown_active_kind" == "history" ]]; then
-        local _sm_ghost_line=${out%%$'\n'*}
-        _smarthistory_hl_to_prompt "${out#*$'\n'}" $(( $#_sm_ghost_line + 1 )) "${_hl[@]}"
-        _smarthistory_prompt_box_show "$REPLY"
-        out=$_sm_ghost_line
-        _hl=()
-    else
-        _smarthistory_prompt_box_hide
-    fi
-    _smarthistory_dropdown_hl_prune
-    if (( ${#_hl} > 0 )); then
-        local base=$#BUFFER
-        for _entry in "${_hl[@]}"; do
-            _parts=(${=_entry})
-            region_highlight+=("$((base + _parts[1])) $((base + _parts[2])) ${_parts[3]}")
-        done
-    fi
-    POSTDISPLAY="$out"
+    _smarthistory_dropdown_splice
     # Restore the xtrace state the user's shell had when we
     # entered the function — see the comment block at the
     # top of the function for why we turn it off in the first
@@ -2337,7 +2674,14 @@ _smarthistory_dropdown_render() {
         # is the command, even in the rare case the command itself
         # contains a run of 2+ spaces later in the line (we only ever
         # split on the first two such runs).
-        args=("$LBUFFER" --limit "$_smarthistory_dropdown_limit" --fields diff,exit_code,command --ansi=off)
+        local -i _sm_limit
+        if [[ "$_smarthistory_dropdown_limit" == "auto" ]]; then
+            # Half the screen, but at least 8 rows.
+            _sm_limit=$(( LINES / 2 > 8 ? LINES / 2 : 8 ))
+        else
+            _sm_limit=$_smarthistory_dropdown_limit
+        fi
+        args=("$LBUFFER" --limit "$_sm_limit" --fields diff,exit_code,command --ansi=off)
         [[ "$_smarthistory_matchmode" == "prefix" ]] && args+=(--prefix)
         case "$_smarthistory_mode" in
             sess)   args+=(--session) ;;
@@ -2471,6 +2815,7 @@ _smarthistory_dropdown_render() {
     # widget assumes when `chosen == 0`.
     _smarthistory_dropdown_chosen=0
     _smarthistory_dropdown_selected=0
+    _smarthistory_dropdown_top=0
     _smarthistory_dropdown_paint
     [[ "$_sm_dropdown_xtrace_was" == "on" ]] && setopt XTRACE
     unset _sm_dropdown_xtrace_was
