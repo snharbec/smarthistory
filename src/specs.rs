@@ -17,6 +17,10 @@
 //! The file is only downloaded by `smarthistory specs update`. The
 //! signature is checked there and not on every read: completion runs on
 //! every key, and the file is the user's own afterwards.
+//!
+//! Specs in figxit's folder for your own ones come first, see [`personal`].
+
+mod personal;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -232,7 +236,7 @@ impl Index {
     }
 }
 
-pub(crate) struct SpecFile {
+struct SpecFile {
     file: BufReader<std::fs::File>,
     index: Index,
     /// Where line 3 starts.
@@ -240,7 +244,7 @@ pub(crate) struct SpecFile {
 }
 
 impl SpecFile {
-    pub(crate) fn open(path: &Path) -> Result<SpecFile> {
+    fn open(path: &Path) -> Result<SpecFile> {
         let mut file = BufReader::new(std::fs::File::open(path)?);
         let mut line = Vec::new();
         let mut start = file.read_until(b'\n', &mut line)? as u64;
@@ -266,19 +270,48 @@ impl SpecFile {
     }
 
     /// The spec called `name` for this system.
-    pub(crate) fn command(&mut self, name: &str) -> Option<Command> {
-        let system = if cfg!(target_os = "macos") { "macos" } else { "linux" };
+    fn command(&mut self, name: &str) -> Option<Command> {
         let mut specs = self.read(name).ok()?;
-        specs.retain(|spec| spec.os.as_deref().is_none_or(|os| os == system));
+        specs.retain(is_for_this_system);
         // `match` tells variants apart by the tool's version text, which
         // isn't worth running the tool for: take the general one.
         let at = specs.iter().position(|spec| spec.matches.is_none()).unwrap_or(0);
         (at < specs.len()).then(|| specs.swap_remove(at))
     }
 
-    pub(crate) fn tools(&self) -> usize {
+    fn tools(&self) -> usize {
         self.index.tools.values().filter(|(name, ..)| !name.contains('/')).count()
     }
+}
+
+fn is_for_this_system(spec: &Command) -> bool {
+    let system = if cfg!(target_os = "macos") { "macos" } else { "linux" };
+    spec.os.as_deref().is_none_or(|os| os == system)
+}
+
+/// All specs there are: your own, then the published ones.
+pub(crate) struct Catalog {
+    personal: PathBuf,
+    published: Option<SpecFile>,
+}
+
+impl Catalog {
+    /// Either can be missing.
+    pub(crate) fn open(published: &Path, personal: PathBuf) -> Catalog {
+        Catalog { personal, published: SpecFile::open(published).ok() }
+    }
+
+    /// The spec called `name`. One of your own replaces the published one,
+    /// unless it can't be read.
+    pub(crate) fn command(&mut self, name: &str) -> Option<Command> {
+        let own = personal::load(&self.personal, name).ok().flatten().map(|(spec, _)| spec);
+        own.filter(is_for_this_system).or_else(|| self.published.as_mut()?.command(name))
+    }
+}
+
+/// The folder of your own specs, the one figxit uses.
+pub(crate) fn personal_dir() -> PathBuf {
+    personal::dir()
 }
 
 /// `completion-specs` in the directory of the history database.
@@ -355,12 +388,35 @@ pub(crate) fn update() -> Result<()> {
 /// `smarthistory specs status`
 pub(crate) fn status() -> Result<()> {
     let path = path();
-    if !path.exists() {
-        println!("No completion specs. Run `smarthistory specs update` to download them (about 8 MB).");
-        return Ok(());
+    let published = path.exists().then(|| SpecFile::open(&path)).transpose();
+    match &published {
+        Ok(Some(file)) => println!("{}: {}", path.display(), describe(file)),
+        Ok(None) => println!("No completion specs. Run `smarthistory specs update` to download them (about 8 MB)."),
+        Err(_) => {}
     }
-    println!("{}: {}", path.display(), describe(&SpecFile::open(&path)?));
-    Ok(())
+    print!("{}", describe_personal(&personal::dir()));
+    published.map(|_| ())
+}
+
+/// Your own specs and what is wrong with them. Empty if there are none.
+fn describe_personal(dir: &Path) -> String {
+    use std::fmt::Write;
+    let tools = personal::tools(dir);
+    if tools.is_empty() {
+        return String::new();
+    }
+    let mut out = format!("{}: {} of your own\n", dir.display(), tools.len());
+    for tool in tools {
+        let state = match personal::load(dir, &tool) {
+            Ok(Some((spec, _))) if !is_for_this_system(&spec) => "not used, it is for another system".into(),
+            Ok(Some((_, problems))) if problems.is_empty() => "ok".into(),
+            Ok(Some((_, problems))) => format!("used, except for:\n    {}", problems.join("\n    ")),
+            Ok(None) => "not used, the name can't be a command".into(),
+            Err(e) => format!("not used: {e:#}"),
+        };
+        let _ = writeln!(out, "  {tool}: {state}");
+    }
+    out
 }
 
 #[cfg(test)]
@@ -456,6 +512,27 @@ pub(crate) mod tests {
         let mut file = SpecFile::open(&path).unwrap();
         assert_eq!(file.command("sed").unwrap().about.unwrap(), "general");
         assert!(file.command("awk").is_none());
+    }
+
+    #[test]
+    fn shows_whats_wrong_with_personal_specs() {
+        let dir = Dir::new("status");
+        assert_eq!(describe_personal(&dir.0), "");
+        for (tool, file, json) in [
+            ("a", "generated.json", r#"{"name":"a"}"#),
+            ("b", "generated.json", "{"),
+            ("c", "generated.json", r#"{"name":"c","options":[]}"#),
+            ("d", "generated.json", r#"{"name":"d"}"#),
+            ("d", "edits.json", r#"{"edit":{"x":{}}}"#),
+        ] {
+            std::fs::create_dir_all(dir.0.join(tool)).unwrap();
+            std::fs::write(dir.0.join(tool).join(file), json).unwrap();
+        }
+        let text = describe_personal(&dir.0);
+        let has = |part: &str| assert!(text.contains(part), "{part}\n{text}");
+        has(": 4 of your own\n  a: ok\n  b: not used: generated.json is not JSON");
+        has("  c: not used: not a valid spec");
+        has("  d: used, except for:\n    edit \"x\": there is no such command\n");
     }
 
     #[test]
