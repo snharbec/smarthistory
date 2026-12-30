@@ -44,7 +44,7 @@ the binary for every call. bash has no Unix-socket builtin and always execs.
 ## What it runs
 
 Only the commands the zsh hooks need: `search`, `next`, `expand`, `add`,
-`capture-tmux`, `capture-herdr`, `config`, `project`. Anything interactive
+`capture-tmux`, `capture-herdr`, `config`, `project`, `complete`. Anything interactive
 (`tui`, `ask`, `create-note`, …) is refused by the server and always run by
 exec'ing the binary, and your own `smarthistory …` invocations at the prompt
 are never routed through it.
