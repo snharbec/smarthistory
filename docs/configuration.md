@@ -80,6 +80,9 @@ value" so you can confirm what the TUI actually sees.
   - [`dropdown.panel`](#dropdownpanel)
   - [`dropdown.historyposition`](#dropdownhistoryposition)
   - [`dropdown.predict`](#dropdownpredict)
+- [Argument completion](#argument-completion)
+  - [`complete.enabled`](#completeenabled)
+  - [`complete.history`](#completehistory)
 - [Autosuggestions](#autosuggestions)
   - [`autosuggest.enabled`](#autosuggestenabled)
 - [Comment expansion](#comment-expansion)
@@ -980,6 +983,64 @@ dropdown.predict=on
 ```
 
 ---
+
+## Argument completion
+
+zsh only. With [`dropdown.enabled=on`](#dropdownenabled), the live dropdown can
+also suggest what comes next on the line: subcommands, options and fixed values,
+each with a description.
+
+```bash
+smarthistory specs update   # once, and whenever you want newer specs
+```
+
+```ini
+dropdown.enabled=on
+complete.enabled=on
+dropdown.look=plain
+```
+
+The suggestions appear after the command and a space, below the matching commands
+from your history. Pick one with `Up` / `Down`:
+
+- `Tab` inserts it. After an option that takes a value, the list goes on with
+  the values.
+- `Enter` inserts and runs it. If a value is still needed, or the spec marks the
+  command as dangerous (shown in red, for example `git clean`), it only inserts;
+  press `Enter` again to run the line.
+
+Aliases are followed: with `alias g=git`, `g che` suggests `checkout`.
+
+What a tool accepts comes from
+[figxit-specs](https://github.com/en3sis/figxit-specs) (MIT, partly derived from
+[withfig/autocomplete](https://github.com/withfig/autocomplete)), which covers
+about 900 tools. `smarthistory specs update` downloads the file (about 8 MB) to
+`~/.local/cache/smarthistory/completion-specs` and refuses it if its signature is
+wrong. Nothing is downloaded at any other time. `smarthistory specs status` shows
+what is installed. Without it, or for a tool it doesn't cover, the dropdown shows
+history only.
+
+Options that only some versions of a tool have are listed without checking your
+version.
+
+### `complete.enabled`
+
+| | |
+|---|---|
+| **Type** | `on` \| `off` |
+| **Default** | `off` |
+
+Whether the live dropdown suggests arguments.
+
+### `complete.history`
+
+| | |
+|---|---|
+| **Type** | non-negative integer |
+| **Default** | `3` |
+
+How many history rows are listed above the arguments. `0` leaves only the
+arguments. If there are none for the line, history gets the whole list.
 
 ## Autosuggestions
 
@@ -2049,6 +2110,8 @@ exist?" reference; the sections above are the long-form per-key docs.
 | `dropdown.highlight`            | `on` \| `off`                     | `off`                                                            | [Live dropdown completion](#live-dropdown-completion)                     |
 | `dropdown.matchmode`            | `prefix` \| `substring`           | `prefix`                                                         | [Live dropdown completion](#live-dropdown-completion)                     |
 | `dropdown.boxchars`             | `ascii` \| `unicode`              | `ascii`                                                          | [Live dropdown completion](#live-dropdown-completion)                     |
+| `complete.enabled`              | `on` \| `off`                     | `off`                                                            | [Argument completion](#argument-completion)                               |
+| `complete.history`              | non-negative int                  | `3`                                                              | [Argument completion](#argument-completion)                               |
 | `dropdown.look`                 | `box` \| `plain` \| `card`        | `box`                                                            | [Live dropdown completion](#live-dropdown-completion)                     |
 | `dropdown.hints`                | `on` \| `off`                     | `off`                                                            | [Live dropdown completion](#live-dropdown-completion)                     |
 | `dropdown.icons`                | `ascii` \| `unicode` \| `nerd` \| `none` | `ascii`                                                          | [Live dropdown completion](#live-dropdown-completion)                     |

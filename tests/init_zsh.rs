@@ -35,6 +35,11 @@ const ROWS: &[(&str, &str, &str)] = &[
 ];
 
 fn paint(name: &str, p: &Paint) -> Option<Drawn> {
+    paint_with(name, p, "")
+}
+
+/// `extra` is run right before painting.
+fn paint_with(name: &str, p: &Paint, extra: &str) -> Option<Drawn> {
     if Command::new("zsh").arg("--version").output().is_err() {
         eprintln!("zsh not found, skipping");
         return None;
@@ -55,6 +60,7 @@ fn paint(name: &str, p: &Paint) -> Option<Drawn> {
         COLUMNS={} LINES={} BUFFER=git LBUFFER=git
         _smarthistory_dropdown_candidates=({}) _smarthistory_dropdown_meta=({}) _smarthistory_dropdown_exit=({})
         _smarthistory_dropdown_active_kind={} _smarthistory_dropdown_chosen={} _smarthistory_dropdown_selected={}
+        {extra}
         _smarthistory_dropdown_paint
         for l in "${{(@f)POSTDISPLAY}}"; do print -r -- "L${{(m)#l}} $l"; done
         all=$BUFFER$POSTDISPLAY
@@ -183,6 +189,35 @@ fn long_list_scrolls_to_the_selection() {
     assert!(d.lines[0].starts_with("+- History (sess) -") && d.lines[0].ends_with(" 5/5 -+"), "{}", d.lines[0]);
     assert!(d.lines[1].starts_with("|  echo a; printf git"), "{}", d.lines[1]);
     assert!(d.lines[3].starts_with("|  gti stash"), "{}", d.lines[3]);
+}
+
+#[test]
+fn suggestions_show_name_and_description() {
+    // Set in the script before painting, next to the two history rows.
+    let args = r#"
+        _smarthistory_dropdown_candidates+=('git checkout ' 'git clean')
+        _smarthistory_dropdown_kinds=('' '' command command)
+        _smarthistory_dropdown_flags=('' '' + '!')
+        _smarthistory_dropdown_labels=('' '' 'checkout, co' clean)
+        _smarthistory_dropdown_abouts=('' '' 'Switch branches' 'Remove untracked files from the working tree')
+        _smarthistory_dropdown_typed=c"#;
+    for look in ["box", "plain", "card"] {
+        let config = format!("dropdown.look={look}\n");
+        let Some(d) = paint_with(
+            &format!("args-{look}"),
+            &Paint { config: &config, size: (56, 24), kind: "search", selected: None, rows: &ROWS[..1] },
+            args.replace("('' '' ", "('' ").as_str(),
+        ) else {
+            return;
+        };
+        assert!(d.widths.iter().all(|w| *w == 55), "{look}: {:?}\n{:#?}", d.widths, d.lines);
+        if look == "plain" {
+            assert_eq!(d.lines[1], " >  checkout, co   Switch branches                     ");
+            assert!(d.lines[2].starts_with(" >  clean          Remove untracked files from"), "{}", d.lines[2]);
+            assert!(d.lines[2].ends_with("th~     "), "{:?}", d.lines[2]);
+            assert!(has_span(&d, "clean", "fg=#e08585"), "dangerous: {:#?}", d.spans);
+        }
+    }
 }
 
 #[test]

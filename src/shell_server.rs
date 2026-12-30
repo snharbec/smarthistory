@@ -69,6 +69,7 @@ pub(crate) const ALLOWED_COMMANDS: &[&str] = &[
     "capture-herdr",
     "config",
     "project",
+    "complete",
 ];
 
 /// How often the idle listener re-checks that its socket file is still

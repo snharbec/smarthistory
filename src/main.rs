@@ -3,6 +3,7 @@
 mod ag;
 mod browser;
 mod codegraph;
+mod complete;
 mod daemon;
 mod debounce;
 mod files;
@@ -18,6 +19,7 @@ mod server;
 #[cfg(unix)]
 mod shell_server;
 mod sources;
+mod specs;
 mod sync;
 mod tui;
 mod util;
@@ -245,6 +247,28 @@ enum Commands {
     Expand {
         /// The comment text to resolve.
         text: String,
+    },
+    /// Print what can come next on a command line.
+    ///
+    /// Used by the zsh dropdown (`complete.enabled=on`): subcommands,
+    /// options and values from the completion specs that
+    /// `smarthistory specs update` installs. Prints nothing if there are
+    /// none for the command.
+    Complete {
+        /// The command line up to the cursor.
+        #[arg(long, allow_hyphen_values = true)]
+        line: String,
+        /// The shell alias the command is, as `name=expansion`.
+        #[arg(long, allow_hyphen_values = true)]
+        alias: Option<String>,
+        /// The most suggestions to print.
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+    /// Download or check the completion specs used by `complete.enabled`.
+    Specs {
+        #[command(subcommand)]
+        action: SpecsAction,
     },
     /// Manage the comments used by comment-expansion (`smarthistory
     /// expand`, the zsh/bash space-triggered widget).
@@ -1040,6 +1064,15 @@ enum ConfigAction {
     Check,
     /// Print every known configuration key with its resolved value.
     List,
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum SpecsAction {
+    /// Download the current specs (about 8 MB, from
+    /// github.com/en3sis/figxit-specs) and check their signature.
+    Update,
+    /// Show which specs are installed.
+    Status,
 }
 
 /// Sub-commands of `smarthistory comments`, which manage the
@@ -1960,6 +1993,8 @@ fn print_config_list<W: std::fmt::Write>(f: &mut W, cfg: &Config) {
     let _ = writeln!(f, "  dropdown.look = {}", cfg.dropdown_look);
     let _ = writeln!(f, "  dropdown.hints = {}", if cfg.dropdown_hints { "on" } else { "off" });
     let _ = writeln!(f, "  dropdown.icons = {}", cfg.dropdown_icons);
+    let _ = writeln!(f, "  complete.enabled = {}", if cfg.complete_enabled { "on" } else { "off" });
+    let _ = writeln!(f, "  complete.history = {}", cfg.complete_history);
     let _ = writeln!(f, "  dropdown.panel = {}", cfg.dropdown_panel);
     let _ = writeln!(f, "  dropdown.minchars = {}", cfg.dropdown_min_chars);
     let _ = writeln!(f, "  segments.minwords = {}", cfg.segments_min_words);
@@ -2468,6 +2503,12 @@ pub struct Config {
     /// `dropdown.look`. The three fields below only apply to `plain`
     /// and `card`.
     dropdown_look: String,
+    /// Whether the dropdown also suggests subcommands, options and
+    /// values (`crate::complete`). Set via `complete.enabled=on|off`.
+    complete_enabled: bool,
+    /// How many history rows are listed above those suggestions. Set via
+    /// `complete.history`.
+    complete_history: usize,
     /// Whether the list ends with a line of key hints and the current
     /// position. Set via `dropdown.hints=on|off`.
     dropdown_hints: bool,
@@ -3067,6 +3108,8 @@ impl Config {
             dropdown_limit: Some(6),
             dropdown_look: "box".to_string(),
             dropdown_hints: false,
+            complete_enabled: false,
+            complete_history: 3,
             dropdown_icons: "ascii".to_string(),
             dropdown_panel: "none".to_string(),
             dropdown_min_chars: 1,
@@ -3353,6 +3396,16 @@ impl Config {
                     "box" | "plain" | "card" => self.dropdown_look = value.trim().to_string(),
                     _ => eprintln!(
                         "warning: dropdown.look={:?} is not one of box/plain/card; keeping the previous value",
+                        value
+                    ),
+                },
+                "complete.enabled" => {
+                    self.complete_enabled = crate::util::parse_bool(value, false);
+                }
+                "complete.history" => match value.trim().parse::<usize>() {
+                    Ok(n) => self.complete_history = n,
+                    _ => eprintln!(
+                        "warning: complete.history={:?} is not a non-negative integer; keeping the previous value",
                         value
                     ),
                 },
@@ -9515,6 +9568,16 @@ fn run_command(args: Args) -> anyhow::Result<()> {
     if matches!(args.command, Commands::RecordSource) {
         return crate::sources::record_current_directory();
     }
+    // Neither needs the database, and `complete` runs on every key.
+    match &args.command {
+        Commands::Complete { line, alias, limit } => {
+            crate::complete::print(line, alias.as_deref(), *limit);
+            return Ok(());
+        }
+        Commands::Specs { action: SpecsAction::Update } => return crate::specs::update(),
+        Commands::Specs { action: SpecsAction::Status } => return crate::specs::status(),
+        _ => {}
+    }
     let conn = init_db()?;
 
     match args.command {
@@ -10710,6 +10773,10 @@ fn run_command(args: Args) -> anyhow::Result<()> {
                     }
                     "dropdown.limit" => println!("{}", cfg.dropdown_limit_text()),
                     "dropdown.look" => println!("{}", cfg.dropdown_look),
+                    "complete.enabled" => {
+                        println!("{}", if cfg.complete_enabled { "on" } else { "off" })
+                    }
+                    "complete.history" => println!("{}", cfg.complete_history),
                     "dropdown.hints" => {
                         println!("{}", if cfg.dropdown_hints { "on" } else { "off" })
                     }
@@ -11254,7 +11321,9 @@ fn run_command(args: Args) -> anyhow::Result<()> {
         Commands::Check { prefix } => {
             tui::run_tui_check(prefix, false)?;
         }
-        Commands::ShellServer { .. } => unreachable!("handled before init_db"),
+        Commands::ShellServer { .. } | Commands::Complete { .. } | Commands::Specs { .. } => {
+            unreachable!("handled before init_db")
+        }
     }
     Ok(())
 }

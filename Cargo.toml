@@ -60,6 +60,11 @@ reqwest = { version = "0.12", features = [
   "native-tls",
 ] }
 ureq = { version = "2", features = ["json"] }
+# For the completion specs (`src/specs.rs`): unpacking them and checking
+# their signature. All three are transitive dependencies already.
+flate2 = "1"
+ring = "0.17"
+base64 = "0.22"
 # In-process syntax highlighting for `tui.highlight` (the TUI's
 # command-list coloring) — the same engine `bat` itself is built on,
 # used here directly instead of shelling out to the `bat` binary.

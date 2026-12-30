@@ -144,6 +144,20 @@ fn shell_server_answers_like_a_direct_exec() {
     assert!(via_server.contains("echo 'a\\nb' ünï"), "{via_server}");
     assert!(via_server.contains(&cwd.canonicalize().unwrap().display().to_string()), "{via_server}");
 
+    // `complete` reads the installed specs, in the client's `HOME`.
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(br#"{"name":"tool","commands":{"start":{"about":"Go"},"stop":{"danger":true}}}"#).unwrap();
+    let gz = gz.finish().unwrap();
+    let head = format!("signature\n{{\"format\":2,\"released\":1,\"tools\":{{\"tool\":[\"tool\",0,{}]}}}}\n", gz.len());
+    std::fs::write(fx.home.join(".local/cache/smarthistory/completion-specs"), [head.as_bytes(), &gz[..]].concat())
+        .unwrap();
+    let args = ["complete", "--line", "tool st"];
+    let (code, via_server, _) = send(&fx.socket, &request("RUN", &cwd, &env, &args));
+    assert_eq!(code, 0);
+    assert_eq!(via_server, "st\ncommand\t.\tstart\tGo\ttool start\ncommand\t!\tstop\t\ttool stop\n");
+    let direct = fx.command().args(args).output().unwrap();
+    assert_eq!(via_server, String::from_utf8_lossy(&direct.stdout));
+
     // Errors keep their exit code and stderr.
     let (code, _, err) = send(&fx.socket, &request("RUN", &cwd, &env, &["config", "get", "no.such.key"]));
     assert_eq!(code, 1);
