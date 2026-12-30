@@ -488,64 +488,16 @@
         assert!(!delete_comment(&conn, "nope").unwrap());
     }
 
-    /// Build the minimal schema `import_history_rows` (and the other
-    /// `import_*` export/import helpers) needs: `history` with its
-    /// dedup index, its two side tables, plus `file_events`,
-    /// `project_sessions`, `project_current`, and `project_pause`.
+    /// An empty database with the real schema.
     fn import_test_db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE history (
-                id INTEGER PRIMARY KEY,
-                command TEXT NOT NULL,
-                directory TEXT NOT NULL,
-                session_id TEXT NOT NULL,
-                exit_code INTEGER,
-                timestamp INTEGER,
-                mode TEXT NOT NULL DEFAULT 'command',
-                host TEXT,
-                changed_at INTEGER
-            );
-            CREATE UNIQUE INDEX idx_history_dedup ON history (command, directory, session_id);
-            CREATE TABLE command_comments (command TEXT PRIMARY KEY, comment TEXT NOT NULL);
-            CREATE TABLE history_output (
-                history_id INTEGER PRIMARY KEY,
-                output TEXT NOT NULL,
-                captured_at INTEGER,
-                FOREIGN KEY (history_id) REFERENCES history(id)
-            );
-            CREATE TABLE file_events (
-                id INTEGER PRIMARY KEY,
-                path TEXT NOT NULL,
-                event_kind TEXT NOT NULL,
-                project_slug TEXT,
-                timestamp INTEGER NOT NULL
-            );
-            CREATE TABLE project_sessions (
-                id INTEGER PRIMARY KEY,
-                project_slug TEXT NOT NULL,
-                start_ts INTEGER NOT NULL,
-                end_ts INTEGER,
-                end_reason TEXT
-            );
-            CREATE TABLE project_current (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                project_slug TEXT NOT NULL,
-                set_ts INTEGER NOT NULL
-            );
-            CREATE TABLE project_pause (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                paused_slug TEXT,
-                paused_at INTEGER NOT NULL
-            );",
-        )
-        .unwrap();
-        crate::sources::ensure_sources_table(&conn).unwrap();
+        init_schema(&conn).unwrap();
         conn
     }
 
     fn export_row(command: &str, directory: &str, session_id: &str) -> HistoryExportRow {
         HistoryExportRow {
+            duration_ms: None,
             id: None,
             command: command.to_string(),
             directory: directory.to_string(),

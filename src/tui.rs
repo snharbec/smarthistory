@@ -6770,7 +6770,7 @@ impl App {
         }
         let (where_clause, params) = self.build_where();
         let sql = format!(
-            "SELECT h.id, h.command, h.directory, h.session_id, h.exit_code, h.timestamp, c.comment, o.output, h.mode \
+            "SELECT h.id, h.command, h.directory, h.session_id, h.exit_code, h.timestamp, c.comment, o.output, h.mode, h.duration_ms \
              FROM history h \
              LEFT JOIN command_comments c ON h.command = c.command \
              LEFT JOIN history_output o ON h.id = o.history_id{} \
@@ -6791,6 +6791,7 @@ impl App {
                     comment: row.get(6).unwrap_or_default(),
                     output: row.get(7).unwrap_or_default(),
                     mode: row.get(8).unwrap_or_default(),
+                    duration_ms: row.get(9).unwrap_or_default(),
                     source: String::new(),
 
                     ..Default::default()

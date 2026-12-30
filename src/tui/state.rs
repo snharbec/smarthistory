@@ -51,6 +51,8 @@ pub struct HistoryRow {
     pub session_id: String,
     pub exit_code: i32,
     pub timestamp: i64,
+    /// How long the last run took, if known.
+    pub duration_ms: Option<i64>,
     pub comment: String,
     pub output: String,
     /// The mode/type of this history entry: "command", "llm", or "question".

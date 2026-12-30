@@ -76,6 +76,21 @@ unset _smarthistory_user_trap
 _smarthistory_last_history_line=""
 _smarthistory_last_cmd=""
 
+# When the running command line started, in microseconds, for its
+# duration. Bash expands `PS0` once per line, after it is read and before
+# it runs; the DEBUG trap can't tell that moment from the prompt's own
+# commands. The value is used as an offset into an empty string, so
+# nothing is printed. Needs bash 5 (`EPOCHREALTIME`); without it, or if
+# something replaces `PS0`, no duration is recorded.
+_smarthistory_started=
+_smarthistory_nothing=
+if [ "${BASH_VERSINFO[0]:-0}" -ge 5 ] && shopt -q promptvars; then
+    case "$PS0" in
+        *_smarthistory_started*) ;; # this script was loaded before
+        *) PS0='${_smarthistory_nothing:$((_smarthistory_started=${EPOCHREALTIME//[!0-9]/})):0}'"$PS0" ;;
+    esac
+fi
+
 # Record a finished command: mirrors `_smarthistory_precmd` in
 # src/init.zsh (same capture-tmux/capture-herdr/add branches, same
 # space-prefix privacy convention), minus the dropdown-specific
@@ -83,6 +98,8 @@ _smarthistory_last_cmd=""
 # part of this port).
 _smarthistory_precmd() {
     local cmd="$1" exit_code="$2"
+    local took=()
+    [ -n "$3" ] && took=(--duration-ms "$3")
     [ -n "$cmd" ] || return 0
     # Space-prefixed commands are sensitive (a credential, a
     # destructive op, a private URL) and must not be recorded — same
@@ -97,7 +114,7 @@ _smarthistory_precmd() {
             ;;
     esac
     if [ -n "$HERDR_PANE_ID" ]; then
-        smarthistory capture-herdr "$cmd" --exit-code "$exit_code" 2>/dev/null
+        smarthistory capture-herdr "$cmd" --exit-code "$exit_code" "${took[@]}" 2>/dev/null
     elif [ -n "$TMUX" ] && [ -n "$TMUX_PANE" ]; then
         local tmux_dir
         tmux_dir=$(smarthistory config get tmuxpaneoutputdir 2>/dev/null)
@@ -106,12 +123,12 @@ _smarthistory_precmd() {
         fi
         local tmux_log="$tmux_dir/output-${TMUX_PANE}.log"
         if [ -f "$tmux_log" ]; then
-            smarthistory capture-tmux "$cmd" "$tmux_log" --exit-code "$exit_code" 2>/dev/null
+            smarthistory capture-tmux "$cmd" "$tmux_log" --exit-code "$exit_code" "${took[@]}" 2>/dev/null
         else
-            smarthistory add "$cmd" --exit-code "$exit_code"
+            smarthistory add "$cmd" --exit-code "$exit_code" "${took[@]}"
         fi
     else
-        smarthistory add "$cmd" --exit-code "$exit_code"
+        smarthistory add "$cmd" --exit-code "$exit_code" "${took[@]}"
     fi
     _smarthistory_last_cmd="$cmd"
     _smarthistory_next_index=0
@@ -120,7 +137,14 @@ _smarthistory_precmd() {
 _smarthistory_last_pwd="$PWD"
 
 _smarthistory_precmd_wrapper() {
-    local exit_code=$?
+    local exit_code=$? took_ms=
+    # Before anything else that takes time.
+    if [ -n "$_smarthistory_started" ]; then
+        took_ms=$(((${EPOCHREALTIME//[!0-9]/} - _smarthistory_started) / 1000))
+        # The clock can have been set back.
+        [ "$took_ms" -ge 0 ] || took_ms=
+        _smarthistory_started=
+    fi
     # Bash has no chpwd hook, so detect directory changes here, before
     # the command check: TUI-staged `cd`s are space-prefixed and never
     # recorded as commands. Detached so a dead mount can't delay the
@@ -139,7 +163,7 @@ _smarthistory_precmd_wrapper() {
         hist_line="${hist_line#*[[:digit:]]  }"
         if [ -n "$hist_line" ] && [ "$hist_line" != "$_smarthistory_last_history_line" ]; then
             _smarthistory_last_history_line="$hist_line"
-            _smarthistory_precmd "$hist_line" "$exit_code"
+            _smarthistory_precmd "$hist_line" "$exit_code" "$took_ms"
         fi
     fi
 }

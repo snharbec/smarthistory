@@ -2238,6 +2238,14 @@ fn exit_filter_as_str_round_trips_through_parse() {
     assert!(ExitFilter::parse("").is_none());
 }
 
+/// The real schema, but the same command can be inserted twice for one
+/// directory and session.
+fn schema_with_repeats(conn: &rusqlite::Connection) -> anyhow::Result<()> {
+    crate::init_schema(conn)?;
+    conn.execute("DROP INDEX idx_history_dedup", [])?;
+    Ok(())
+}
+
 /// Build a fresh in-memory `App` whose `history` table is
 /// pre-populated with the rows in `rows`. `rows` is a slice
 /// of `(command, timestamp_offset_secs)` — the timestamp is
@@ -2246,28 +2254,7 @@ fn exit_filter_as_str_round_trips_through_parse() {
 fn stats_test_app(rows: &[(&str, i64)]) -> App {
     use rusqlite::Connection;
     let conn = Connection::open_in_memory().expect("open in-memory db");
-    conn.execute_batch(
-        "CREATE TABLE history (
-                            id INTEGER PRIMARY KEY,
-                            command TEXT NOT NULL,
-                            directory TEXT NOT NULL,
-                            session_id TEXT NOT NULL,
-                            exit_code INTEGER,
-                            timestamp INTEGER DEFAULT (strftime('%s', 'now')),
-                            mode TEXT NOT NULL DEFAULT 'command'
-                        );
-                        CREATE TABLE command_comments (
-                            command TEXT PRIMARY KEY,
-                            comment TEXT NOT NULL
-                        );
-                        CREATE TABLE history_output (
-                            history_id INTEGER PRIMARY KEY,
-                            output TEXT NOT NULL,
-                            captured_at INTEGER DEFAULT (strftime('%s', 'now')),
-                            FOREIGN KEY (history_id) REFERENCES history(id) ON DELETE CASCADE
-                        );",
-    )
-    .expect("schema");
+    schema_with_repeats(&conn).expect("schema");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -2339,28 +2326,7 @@ fn stats_test_app(rows: &[(&str, i64)]) -> App {
 fn global_test_app(rows: &[(&str, i64)]) -> App {
     use rusqlite::Connection;
     let conn = Connection::open_in_memory().expect("open in-memory db");
-    conn.execute_batch(
-        "CREATE TABLE history (
-                            id INTEGER PRIMARY KEY,
-                            command TEXT NOT NULL,
-                            directory TEXT NOT NULL,
-                            session_id TEXT NOT NULL,
-                            exit_code INTEGER,
-                            timestamp INTEGER DEFAULT (strftime('%s', 'now')),
-                            mode TEXT NOT NULL DEFAULT 'command'
-                        );
-                        CREATE TABLE command_comments (
-                            command TEXT PRIMARY KEY,
-                            comment TEXT NOT NULL
-                        );
-                        CREATE TABLE history_output (
-                            history_id INTEGER PRIMARY KEY,
-                            output TEXT NOT NULL,
-                            captured_at INTEGER DEFAULT (strftime('%s', 'now')),
-                            FOREIGN KEY (history_id) REFERENCES history(id) ON DELETE CASCADE
-                        );",
-    )
-    .expect("schema");
+    schema_with_repeats(&conn).expect("schema");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -2416,30 +2382,7 @@ fn global_test_app(rows: &[(&str, i64)]) -> App {
 fn global_test_app_with_dedup_index(rows: &[(&str, i64)]) -> App {
     use rusqlite::Connection;
     let conn = Connection::open_in_memory().expect("open in-memory db");
-    conn.execute_batch(
-        "CREATE TABLE history (
-                            id INTEGER PRIMARY KEY,
-                            command TEXT NOT NULL,
-                            directory TEXT NOT NULL,
-                            session_id TEXT NOT NULL,
-                            exit_code INTEGER,
-                            timestamp INTEGER DEFAULT (strftime('%s', 'now')),
-                            mode TEXT NOT NULL DEFAULT 'command'
-                        );
-                        CREATE TABLE command_comments (
-                            command TEXT PRIMARY KEY,
-                            comment TEXT NOT NULL
-                        );
-                        CREATE TABLE history_output (
-                            history_id INTEGER PRIMARY KEY,
-                            output TEXT NOT NULL,
-                            captured_at INTEGER DEFAULT (strftime('%s', 'now')),
-                            FOREIGN KEY (history_id) REFERENCES history(id) ON DELETE CASCADE
-                        );
-                        CREATE UNIQUE INDEX idx_history_dedup
-                            ON history (command, directory, session_id);",
-    )
-    .expect("schema");
+    crate::init_schema(&conn).expect("schema");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -2661,28 +2604,7 @@ fn cycle_exit_filter_refreshes_rows() {
     // our own mixed table here.
     use rusqlite::Connection;
     let conn = Connection::open_in_memory().expect("open in-memory db");
-    conn.execute_batch(
-        "CREATE TABLE history (
-                            id INTEGER PRIMARY KEY,
-                            command TEXT NOT NULL,
-                            directory TEXT NOT NULL,
-                            session_id TEXT NOT NULL,
-                            exit_code INTEGER,
-                            timestamp INTEGER DEFAULT (strftime('%s', 'now')),
-                            mode TEXT NOT NULL DEFAULT 'command'
-                        );
-                        CREATE TABLE command_comments (
-                            command TEXT PRIMARY KEY,
-                            comment TEXT NOT NULL
-                        );
-                        CREATE TABLE history_output (
-                            history_id INTEGER PRIMARY KEY,
-                            output TEXT NOT NULL,
-                            captured_at INTEGER DEFAULT (strftime('%s', 'now')),
-                            FOREIGN KEY (history_id) REFERENCES history(id) ON DELETE CASCADE
-                        );",
-    )
-    .expect("create tables");
+    schema_with_repeats(&conn).expect("create tables");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -3403,28 +3325,7 @@ fn selected_row_finds_labeled_only_rows() {
     // that triggered the user's bug report.
     use rusqlite::Connection;
     let conn = Connection::open_in_memory().expect("open in-memory db");
-    conn.execute_batch(
-        "CREATE TABLE history (
-                            id INTEGER PRIMARY KEY,
-                            command TEXT NOT NULL,
-                            directory TEXT NOT NULL,
-                            session_id TEXT NOT NULL,
-                            exit_code INTEGER,
-                            timestamp INTEGER DEFAULT (strftime('%s', 'now')),
-                            mode TEXT NOT NULL DEFAULT 'command'
-                        );
-                        CREATE TABLE command_comments (
-                            command TEXT PRIMARY KEY,
-                            comment TEXT NOT NULL
-                        );
-                        CREATE TABLE history_output (
-                            history_id INTEGER PRIMARY KEY,
-                            output TEXT NOT NULL,
-                            captured_at INTEGER DEFAULT (strftime('%s', 'now')),
-                            FOREIGN KEY (history_id) REFERENCES history(id) ON DELETE CASCADE
-                        );",
-    )
-    .expect("create tables");
+    schema_with_repeats(&conn).expect("create tables");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -3543,28 +3444,7 @@ fn select_for_run_on_labeled_only_row_stages_command() {
     let _env_guard = lock_or_recover(&ENV_LOCK);
     use rusqlite::Connection;
     let conn = Connection::open_in_memory().expect("open in-memory db");
-    conn.execute_batch(
-        "CREATE TABLE history (
-                            id INTEGER PRIMARY KEY,
-                            command TEXT NOT NULL,
-                            directory TEXT NOT NULL,
-                            session_id TEXT NOT NULL,
-                            exit_code INTEGER,
-                            timestamp INTEGER DEFAULT (strftime('%s', 'now')),
-                            mode TEXT NOT NULL DEFAULT 'command'
-                        );
-                        CREATE TABLE command_comments (
-                            command TEXT PRIMARY KEY,
-                            comment TEXT NOT NULL
-                        );
-                        CREATE TABLE history_output (
-                            history_id INTEGER PRIMARY KEY,
-                            output TEXT NOT NULL,
-                            captured_at INTEGER DEFAULT (strftime('%s', 'now')),
-                            FOREIGN KEY (history_id) REFERENCES history(id) ON DELETE CASCADE
-                        );",
-    )
-    .expect("create tables");
+    schema_with_repeats(&conn).expect("create tables");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -4774,37 +4654,7 @@ impl crate::llm::LlmClient for FakeLlm {
 fn make_llm_app(query: &str, fake: FakeLlm) -> App {
     use rusqlite::Connection;
     let conn = Connection::open_in_memory().expect("open in-memory db");
-    conn.execute_batch(
-        "CREATE TABLE history (
-                            id INTEGER PRIMARY KEY,
-                            command TEXT NOT NULL,
-                            directory TEXT NOT NULL,
-                            session_id TEXT NOT NULL,
-                            exit_code INTEGER,
-                            timestamp INTEGER DEFAULT (strftime('%s', 'now')),
-                            mode TEXT NOT NULL DEFAULT 'command'
-                        );
-                        CREATE TABLE command_comments (
-                            command TEXT PRIMARY KEY,
-                            comment TEXT NOT NULL
-                        );
-                        CREATE TABLE history_output (
-                            history_id INTEGER PRIMARY KEY,
-                            output TEXT NOT NULL,
-                            captured_at INTEGER DEFAULT (strftime('%s', 'now')),
-                            FOREIGN KEY (history_id) REFERENCES history(id) ON DELETE CASCADE
-                        );
-                        -- The dedup index that backs the `ON
-                        -- CONFLICT (command, directory, session_id)`
-                        -- clause used by `run_llm_query`. In the
-                        -- production schema this is created by
-                        -- `init_db` in main.rs; tests have to
-                        -- declare it themselves since they build
-                        -- a fresh in-memory database.
-                        CREATE UNIQUE INDEX idx_history_dedup
-                            ON history (command, directory, session_id);",
-    )
-    .expect("create tables");
+    crate::init_schema(&conn).expect("create tables");
     App::new(
         conn,
         Mode::Global,
@@ -4998,30 +4848,7 @@ fn run_llm_query_surfaces_not_configured_when_client_is_none() {
     // panicking.
     use rusqlite::Connection;
     let conn = Connection::open_in_memory().expect("open in-memory db");
-    conn.execute_batch(
-        "CREATE TABLE history (
-                            id INTEGER PRIMARY KEY,
-                            command TEXT NOT NULL,
-                            directory TEXT NOT NULL,
-                            session_id TEXT NOT NULL,
-                            exit_code INTEGER,
-                            timestamp INTEGER DEFAULT (strftime('%s', 'now')),
-                            mode TEXT NOT NULL DEFAULT 'command'
-                        );
-                        CREATE TABLE command_comments (
-                            command TEXT PRIMARY KEY,
-                            comment TEXT NOT NULL
-                        );
-                        CREATE TABLE history_output (
-                            history_id INTEGER PRIMARY KEY,
-                            output TEXT NOT NULL,
-                            captured_at INTEGER DEFAULT (strftime('%s', 'now')),
-                            FOREIGN KEY (history_id) REFERENCES history(id) ON DELETE CASCADE
-                        );
-                        CREATE UNIQUE INDEX idx_history_dedup
-                            ON history (command, directory, session_id);",
-    )
-    .expect("create tables");
+    crate::init_schema(&conn).expect("create tables");
     let mut app = App::new(
         conn,
         Mode::Global,
@@ -6295,30 +6122,7 @@ fn run_llm_query_does_not_reuse_stale_preview() {
 fn output_test_app(rows: &[(&str, &str)]) -> App {
     use rusqlite::Connection;
     let conn = Connection::open_in_memory().expect("open in-memory db");
-    conn.execute_batch(
-        "CREATE TABLE history (
-                            id INTEGER PRIMARY KEY,
-                            command TEXT NOT NULL,
-                            directory TEXT NOT NULL,
-                            session_id TEXT NOT NULL,
-                            exit_code INTEGER,
-                            timestamp INTEGER DEFAULT (strftime('%s', 'now')),
-                            mode TEXT NOT NULL DEFAULT 'command'
-                        );
-                        CREATE TABLE command_comments (
-                            command TEXT PRIMARY KEY,
-                            comment TEXT NOT NULL
-                        );
-                        CREATE TABLE history_output (
-                            history_id INTEGER PRIMARY KEY,
-                            output TEXT NOT NULL,
-                            captured_at INTEGER DEFAULT (strftime('%s', 'now')),
-                            FOREIGN KEY (history_id) REFERENCES history(id) ON DELETE CASCADE
-                        );
-                        CREATE UNIQUE INDEX idx_history_dedup
-                            ON history (command, directory, session_id);",
-    )
-    .expect("schema");
+    crate::init_schema(&conn).expect("schema");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -8812,28 +8616,7 @@ fn labeled_only_row_appears_at_end_of_merged_list() {
     let _env_guard = lock_or_recover(&ENV_LOCK);
     use rusqlite::Connection;
     let conn = Connection::open_in_memory().expect("open in-memory db");
-    conn.execute_batch(
-        "CREATE TABLE history (
-                            id INTEGER PRIMARY KEY,
-                            command TEXT NOT NULL,
-                            directory TEXT NOT NULL,
-                            session_id TEXT NOT NULL,
-                            exit_code INTEGER,
-                            timestamp INTEGER DEFAULT (strftime('%s', 'now')),
-                            mode TEXT NOT NULL DEFAULT 'command'
-                        );
-                        CREATE TABLE command_comments (
-                            command TEXT PRIMARY KEY,
-                            comment TEXT NOT NULL
-                        );
-                        CREATE TABLE history_output (
-                            history_id INTEGER PRIMARY KEY,
-                            output TEXT NOT NULL,
-                            captured_at INTEGER DEFAULT (strftime('%s', 'now')),
-                            FOREIGN KEY (history_id) REFERENCES history(id) ON DELETE CASCADE
-                        );",
-    )
-    .expect("create tables");
+    schema_with_repeats(&conn).expect("create tables");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -8942,28 +8725,7 @@ fn refresh_does_not_requery_labeled_rows_on_keystroke() {
     let _env_guard = lock_or_recover(&ENV_LOCK);
     use rusqlite::Connection;
     let conn = Connection::open_in_memory().expect("open in-memory db");
-    conn.execute_batch(
-        "CREATE TABLE history (
-                            id INTEGER PRIMARY KEY,
-                            command TEXT NOT NULL,
-                            directory TEXT NOT NULL,
-                            session_id TEXT NOT NULL,
-                            exit_code INTEGER,
-                            timestamp INTEGER DEFAULT (strftime('%s', 'now')),
-                            mode TEXT NOT NULL DEFAULT 'command'
-                        );
-                        CREATE TABLE command_comments (
-                            command TEXT PRIMARY KEY,
-                            comment TEXT NOT NULL
-                        );
-                        CREATE TABLE history_output (
-                            history_id INTEGER PRIMARY KEY,
-                            output TEXT NOT NULL,
-                            captured_at INTEGER DEFAULT (strftime('%s', 'now')),
-                            FOREIGN KEY (history_id) REFERENCES history(id) ON DELETE CASCADE
-                        );",
-    )
-    .expect("create tables");
+    schema_with_repeats(&conn).expect("create tables");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -9085,28 +8847,7 @@ fn labeled_row_already_in_primary_list_is_not_duplicated() {
     let _env_guard = lock_or_recover(&ENV_LOCK);
     use rusqlite::Connection;
     let conn = Connection::open_in_memory().expect("open in-memory db");
-    conn.execute_batch(
-        "CREATE TABLE history (
-                            id INTEGER PRIMARY KEY,
-                            command TEXT NOT NULL,
-                            directory TEXT NOT NULL,
-                            session_id TEXT NOT NULL,
-                            exit_code INTEGER,
-                            timestamp INTEGER DEFAULT (strftime('%s', 'now')),
-                            mode TEXT NOT NULL DEFAULT 'command'
-                        );
-                        CREATE TABLE command_comments (
-                            command TEXT PRIMARY KEY,
-                            comment TEXT NOT NULL
-                        );
-                        CREATE TABLE history_output (
-                            history_id INTEGER PRIMARY KEY,
-                            output TEXT NOT NULL,
-                            captured_at INTEGER DEFAULT (strftime('%s', 'now')),
-                            FOREIGN KEY (history_id) REFERENCES history(id) ON DELETE CASCADE
-                        );",
-    )
-    .expect("create tables");
+    schema_with_repeats(&conn).expect("create tables");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -9206,28 +8947,7 @@ fn labeled_only_row_stays_at_end_even_if_newer() {
     let _env_guard = lock_or_recover(&ENV_LOCK);
     use rusqlite::Connection;
     let conn = Connection::open_in_memory().expect("open in-memory db");
-    conn.execute_batch(
-        "CREATE TABLE history (
-                            id INTEGER PRIMARY KEY,
-                            command TEXT NOT NULL,
-                            directory TEXT NOT NULL,
-                            session_id TEXT NOT NULL,
-                            exit_code INTEGER,
-                            timestamp INTEGER DEFAULT (strftime('%s', 'now')),
-                            mode TEXT NOT NULL DEFAULT 'command'
-                        );
-                        CREATE TABLE command_comments (
-                            command TEXT PRIMARY KEY,
-                            comment TEXT NOT NULL
-                        );
-                        CREATE TABLE history_output (
-                            history_id INTEGER PRIMARY KEY,
-                            output TEXT NOT NULL,
-                            captured_at INTEGER DEFAULT (strftime('%s', 'now')),
-                            FOREIGN KEY (history_id) REFERENCES history(id) ON DELETE CASCADE
-                        );",
-    )
-    .expect("create tables");
+    schema_with_repeats(&conn).expect("create tables");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -9343,28 +9063,7 @@ fn labeled_only_partition_in_frequency_mode() {
     let _env_guard = lock_or_recover(&ENV_LOCK);
     use rusqlite::Connection;
     let conn = Connection::open_in_memory().expect("open in-memory db");
-    conn.execute_batch(
-        "CREATE TABLE history (
-                            id INTEGER PRIMARY KEY,
-                            command TEXT NOT NULL,
-                            directory TEXT NOT NULL,
-                            session_id TEXT NOT NULL,
-                            exit_code INTEGER,
-                            timestamp INTEGER DEFAULT (strftime('%s', 'now')),
-                            mode TEXT NOT NULL DEFAULT 'command'
-                        );
-                        CREATE TABLE command_comments (
-                            command TEXT PRIMARY KEY,
-                            comment TEXT NOT NULL
-                        );
-                        CREATE TABLE history_output (
-                            history_id INTEGER PRIMARY KEY,
-                            output TEXT NOT NULL,
-                            captured_at INTEGER DEFAULT (strftime('%s', 'now')),
-                            FOREIGN KEY (history_id) REFERENCES history(id) ON DELETE CASCADE
-                        );",
-    )
-    .expect("create tables");
+    schema_with_repeats(&conn).expect("create tables");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -13206,19 +12905,7 @@ fn select_for_run_in_segments_mode_stages_editor_at_line() {
 fn directories_test_app(rows: &[(&str, &str, i64)]) -> App {
     use rusqlite::Connection;
     let conn = Connection::open_in_memory().expect("open in-memory db");
-    conn.execute_batch(
-        "CREATE TABLE history (
-                    id INTEGER PRIMARY KEY,
-                    command TEXT NOT NULL,
-                    directory TEXT NOT NULL,
-                    session_id TEXT NOT NULL,
-                    exit_code INTEGER,
-                    timestamp INTEGER DEFAULT \
-                     (strftime('%s', 'now')),
-                    mode TEXT NOT NULL DEFAULT 'command'
-                );",
-    )
-    .expect("schema");
+    schema_with_repeats(&conn).expect("schema");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -19183,7 +18870,7 @@ fn directory_source_tmux_excludes_labeled_history_rows() {
     // return.
     app.conn
         .execute(
-            "CREATE TABLE command_comments (
+            "CREATE TABLE IF NOT EXISTS command_comments (
                         command TEXT PRIMARY KEY,
                         comment TEXT NOT NULL
                     )",
@@ -19197,7 +18884,7 @@ fn directory_source_tmux_excludes_labeled_history_rows() {
     // which would mask the bug in this test).
     app.conn
         .execute(
-            "CREATE TABLE history_output (
+            "CREATE TABLE IF NOT EXISTS history_output (
                         history_id INTEGER PRIMARY KEY,
                         output TEXT NOT NULL
                     )",
@@ -20225,6 +19912,7 @@ fn fetch_panes_workspace_label_match_keeps_whole_group() {
         .unwrap_or(0);
     app.session_panes = vec![
         HistoryRow {
+            duration_ms: None,
             id: -1,
             command: "SmartHistory".to_string(),
             directory: "/tmp/SmartHistory".to_string(),
@@ -20243,6 +19931,7 @@ fn fetch_panes_workspace_label_match_keeps_whole_group() {
             agent_waiting: false,
         },
         HistoryRow {
+            duration_ms: None,
             id: -2,
             command: "zsh".to_string(),
             directory: "/tmp/SmartHistory".to_string(),
@@ -20261,6 +19950,7 @@ fn fetch_panes_workspace_label_match_keeps_whole_group() {
             agent_waiting: false,
         },
         HistoryRow {
+            duration_ms: None,
             id: -3,
             command: "vim".to_string(),
             directory: "/tmp/SmartHistory".to_string(),
@@ -20624,6 +20314,7 @@ fn fetch_panes_pane_match_keeps_parent_workspace_header() {
         .unwrap_or(0);
     app.session_panes = vec![
         HistoryRow {
+            duration_ms: None,
             id: -1,
             command: "SmartHistory".to_string(),
             directory: "/tmp/SmartHistory".to_string(),
@@ -20642,6 +20333,7 @@ fn fetch_panes_pane_match_keeps_parent_workspace_header() {
             agent_waiting: false,
         },
         HistoryRow {
+            duration_ms: None,
             id: -2,
             command: "vim".to_string(),
             directory: "/tmp/SmartHistory".to_string(),
@@ -22329,7 +22021,7 @@ fn panes_mode_excludes_labeled_history_rows() {
     app.panes_filter = PanesFilter::Windows;
     app.conn
         .execute(
-            "CREATE TABLE command_comments (
+            "CREATE TABLE IF NOT EXISTS command_comments (
                         command TEXT PRIMARY KEY,
                         comment TEXT NOT NULL
                     )",
@@ -22338,7 +22030,7 @@ fn panes_mode_excludes_labeled_history_rows() {
         .expect("cc");
     app.conn
         .execute(
-            "CREATE TABLE history_output (
+            "CREATE TABLE IF NOT EXISTS history_output (
                         history_id INTEGER PRIMARY KEY,
                         output TEXT NOT NULL
                     )",
@@ -23081,13 +22773,13 @@ fn jira_mode_excludes_labeled_history_rows() {
     let mut app = directories_test_app(&[(labeled_cmd, "/tmp", 60)]);
     app.conn
         .execute(
-            "CREATE TABLE command_comments (command TEXT PRIMARY KEY, comment TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS command_comments (command TEXT PRIMARY KEY, comment TEXT NOT NULL)",
             [],
         )
         .expect("cc");
     app.conn
         .execute(
-            "CREATE TABLE history_output (history_id INTEGER PRIMARY KEY, output TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS history_output (history_id INTEGER PRIMARY KEY, output TEXT NOT NULL)",
             [],
         )
         .expect("ho");
@@ -24802,26 +24494,7 @@ fn push_char_in_global_mode_fires_search_immediately() {
     // `unwrap_or_default()`,
     // leaving `rows`
     // empty).
-    conn.execute_batch(
-        "CREATE TABLE history (
-                    id INTEGER PRIMARY KEY,
-                    command TEXT NOT NULL,
-                    directory TEXT NOT NULL,
-                    session_id TEXT NOT NULL,
-                    exit_code INTEGER,
-                    timestamp INTEGER DEFAULT (strftime('%s', 'now')),
-                    mode TEXT NOT NULL DEFAULT 'command'
-                );
-                CREATE TABLE command_comments (
-                    command TEXT PRIMARY KEY,
-                    comment TEXT NOT NULL
-                );
-                CREATE TABLE history_output (
-                    history_id INTEGER PRIMARY KEY,
-                    output TEXT
-                );",
-    )
-    .expect("schema");
+    schema_with_repeats(&conn).expect("schema");
     // Two rows: one matches
     // `git`, one doesn't.
     // After the keystroke
@@ -24955,26 +24628,7 @@ fn push_char_in_global_mode_fires_search_immediately() {
 fn backspace_in_global_mode_fires_search_immediately() {
     use rusqlite::Connection;
     let conn = Connection::open_in_memory().expect("open in-memory db");
-    conn.execute_batch(
-        "CREATE TABLE history (
-                    id INTEGER PRIMARY KEY,
-                    command TEXT NOT NULL,
-                    directory TEXT NOT NULL,
-                    session_id TEXT NOT NULL,
-                    exit_code INTEGER,
-                    timestamp INTEGER DEFAULT (strftime('%s', 'now')),
-                    mode TEXT NOT NULL DEFAULT 'command'
-                );
-                CREATE TABLE command_comments (
-                    command TEXT PRIMARY KEY,
-                    comment TEXT NOT NULL
-                );
-                CREATE TABLE history_output (
-                    history_id INTEGER PRIMARY KEY,
-                    output TEXT
-                );",
-    )
-    .expect("schema");
+    schema_with_repeats(&conn).expect("schema");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -25076,26 +24730,7 @@ fn push_char_then_backspace_to_empty_does_not_re_fetch() {
     // fetch SQL LEFT
     // JOINs on both
     // tables).
-    conn.execute_batch(
-        "CREATE TABLE history (
-                    id INTEGER PRIMARY KEY,
-                    command TEXT NOT NULL,
-                    directory TEXT NOT NULL,
-                    session_id TEXT NOT NULL,
-                    exit_code INTEGER,
-                    timestamp INTEGER DEFAULT (strftime('%s', 'now')),
-                    mode TEXT NOT NULL DEFAULT 'command'
-                );
-                CREATE TABLE command_comments (
-                    command TEXT PRIMARY KEY,
-                    comment TEXT NOT NULL
-                );
-                CREATE TABLE history_output (
-                    history_id INTEGER PRIMARY KEY,
-                    output TEXT
-                );",
-    )
-    .expect("schema");
+    schema_with_repeats(&conn).expect("schema");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -26494,13 +26129,13 @@ fn non_jira_edit_comment_keeps_local_behaviour() {
     // an empty list.
     app.conn
         .execute(
-            "CREATE TABLE command_comments (command TEXT PRIMARY KEY, comment TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS command_comments (command TEXT PRIMARY KEY, comment TEXT NOT NULL)",
             [],
         )
         .expect("cc");
     app.conn
         .execute(
-            "CREATE TABLE history_output (history_id INTEGER PRIMARY KEY, output TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS history_output (history_id INTEGER PRIMARY KEY, output TEXT NOT NULL)",
             [],
         )
         .expect("ho");

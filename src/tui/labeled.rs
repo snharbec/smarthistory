@@ -21,7 +21,7 @@ use anyhow::Result;
 /// duplicate filter is on, only the newest instance
 /// of each command is kept.
 pub(crate) fn fetch(app: &App) -> Result<Vec<HistoryRow>> {
-    let sql = "SELECT h.id, h.command, h.directory, h.session_id, h.exit_code, h.timestamp, c.comment, o.output, h.mode \
+    let sql = "SELECT h.id, h.command, h.directory, h.session_id, h.exit_code, h.timestamp, c.comment, o.output, h.mode, h.duration_ms \
                FROM history h \
                JOIN command_comments c ON h.command = c.command \
                LEFT JOIN history_output o ON h.id = o.history_id \
@@ -39,6 +39,7 @@ pub(crate) fn fetch(app: &App) -> Result<Vec<HistoryRow>> {
                 comment: row.get(6).unwrap_or_default(),
                 output: row.get(7).unwrap_or_default(),
                 mode: row.get(8).unwrap_or_default(),
+                duration_ms: row.get(9).unwrap_or_default(),
                 source: String::new(),
 
                 ..Default::default()

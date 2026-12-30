@@ -161,6 +161,80 @@ struct Args {
     command: Commands,
 }
 
+/// What `search` and `select` can narrow the history down by, besides
+/// the command, the place and the exit status.
+#[derive(clap::Args, Debug, Default, Clone)]
+struct SearchFilter {
+    /// Only commands that failed; short for `--exit-code ERROR`.
+    #[arg(long, conflicts_with = "exit_code")]
+    failed: bool,
+    /// Only commands run at or after this time: an age such as `7d`,
+    /// `12h` or `1d6h`, or Unix epoch seconds.
+    #[arg(long, value_name = "TIME", value_parser = parse_time_bound)]
+    since: Option<i64>,
+    /// Only commands run at or before this time, in the same forms as
+    /// `--since`.
+    #[arg(long, value_name = "TIME", value_parser = parse_time_bound)]
+    until: Option<i64>,
+    /// Only commands run on this machine (its name up to the first dot;
+    /// case is ignored).
+    #[arg(long, value_name = "NAME")]
+    host: Option<String>,
+    /// Only commands that ran at least this long, such as `30s` or
+    /// `1m30s`. Leaves out commands without a known duration.
+    #[arg(long, value_name = "DURATION", value_parser = parse_longer_than)]
+    longer_than: Option<i64>,
+    /// Which commands come first: the `newest`, or the `slowest`.
+    #[arg(long, value_enum, default_value_t = SortBy::Newest)]
+    sort: SortBy,
+}
+
+#[derive(clap::ValueEnum, Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum SortBy {
+    #[default]
+    Newest,
+    Slowest,
+}
+
+impl SearchFilter {
+    /// Narrow down a query built by [`build_search_where_clause`].
+    fn apply(&self, sql: &mut String, params: &mut Vec<Box<dyn rusqlite::ToSql>>) {
+        if self.failed {
+            sql.push_str(" AND h.exit_code != 0");
+        }
+        let time = time_range_clause("h.timestamp", self.since, self.until);
+        sql.push_str(&time.clause);
+        params.extend(time.params);
+        if let Some(host) = &self.host {
+            // NULL is this machine.
+            let host = crate::util::host_label(host);
+            if host == crate::util::local_host_label() {
+                sql.push_str(" AND (h.host IS NULL OR h.host = ?)");
+            } else {
+                sql.push_str(" AND h.host = ?");
+            }
+            params.push(Box::new(host));
+        }
+        if let Some(ms) = self.longer_than {
+            sql.push_str(" AND h.duration_ms >= ?");
+            params.push(Box::new(ms));
+        }
+    }
+
+    fn order_and_limit(&self, sql: &mut String, limit: usize) {
+        match self.sort {
+            SortBy::Newest => append_order_and_limit(sql, limit),
+            SortBy::Slowest => {
+                // NULL sorts last.
+                sql.push_str(" ORDER BY h.duration_ms DESC, h.timestamp DESC");
+                if limit > 0 {
+                    sql.push_str(&format!(" LIMIT {limit}"));
+                }
+            }
+        }
+    }
+}
+
 #[derive(clap::Subcommand, Debug)]
 enum Commands {
     /// Record a completed command in the history database.
@@ -173,6 +247,9 @@ enum Commands {
         /// The command's exit status.
         #[arg(short, long)]
         exit_code: i32,
+        /// How long the command ran, in milliseconds.
+        #[arg(long, value_name = "MS")]
+        duration_ms: Option<u64>,
         /// Optional comment attached to the history entry. Searchable
         /// from the TUI and CLI.
         #[arg(long)]
@@ -197,9 +274,11 @@ enum Commands {
         /// Restrict results by exit status: `OK` or `ERROR`.
         #[arg(long)]
         exit_code: Option<String>,
+        #[command(flatten)]
+        filter: SearchFilter,
         /// Comma-separated list of columns to return. Available: command,
         /// directory, session_id, exit_code, timestamp, id, comment, output,
-        /// time, diff, base. May also be passed multiple times: -f command
+        /// host, duration_ms, time, diff, base, duration. May also be passed multiple times: -f command
         /// -f directory.
         #[arg(short, long, value_delimiter = ',')]
         fields: Option<Vec<String>>,
@@ -323,9 +402,11 @@ enum Commands {
         /// Restrict results by exit status: `OK` or `ERROR`.
         #[arg(long)]
         exit_code: Option<String>,
+        #[command(flatten)]
+        filter: SearchFilter,
         /// Comma-separated list of columns to return. Available: command,
         /// directory, session_id, exit_code, timestamp, id, comment, output,
-        /// time, diff, base. May also be passed multiple times: -f command
+        /// host, duration_ms, time, diff, base, duration. May also be passed multiple times: -f command
         /// -f directory.
         #[arg(short, long, value_delimiter = ',')]
         fields: Option<Vec<String>>,
@@ -508,7 +589,7 @@ enum Commands {
     List {
         /// Comma-separated list of columns to return. Available: command,
         /// directory, session_id, exit_code, timestamp, id, comment, output,
-        /// time, diff, base. May also be passed multiple times: -f command
+        /// host, duration_ms, time, diff, base, duration. May also be passed multiple times: -f command
         /// -f directory.
         #[arg(short, long, value_delimiter = ',')]
         fields: Option<Vec<String>>,
@@ -775,6 +856,9 @@ enum Commands {
         /// The command's exit status.
         #[arg(short, long)]
         exit_code: i32,
+        /// How long the command ran, in milliseconds.
+        #[arg(long, value_name = "MS")]
+        duration_ms: Option<u64>,
     },
     /// Capture a command's output from a herdr pane's scrollback.
     ///
@@ -788,6 +872,9 @@ enum Commands {
         /// The command's exit status.
         #[arg(short, long)]
         exit_code: i32,
+        /// How long the command ran, in milliseconds.
+        #[arg(long, value_name = "MS")]
+        duration_ms: Option<u64>,
     },
     /// herdr socket-API helpers.
     ///
@@ -1265,6 +1352,9 @@ struct HistoryExportRow {
     /// rows import as local (NULL), the right guess for a backup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host: Option<String>,
+    /// How long the command ran, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<i64>,
     /// Optional comment (from command_comments table).
     #[serde(skip_serializing_if = "Option::is_none")]
     comment: Option<String>,
@@ -5401,6 +5491,11 @@ fn capture_command_output(
     Ok((joined, exit_code, limited))
 }
 
+/// `--duration-ms` as SQLite stores it.
+fn stored_duration(duration_ms: Option<u64>) -> Option<i64> {
+    duration_ms.map(|ms| i64::try_from(ms).unwrap_or(i64::MAX))
+}
+
 /// Upsert a history row and return its id. This matches the dedup key
 /// used by the zsh hook.
 fn upsert_history_row(
@@ -5409,14 +5504,16 @@ fn upsert_history_row(
     directory: &str,
     session_id: &str,
     exit_code: i32,
+    duration_ms: Option<u64>,
 ) -> anyhow::Result<i64> {
     conn.execute(
-        "INSERT INTO history (command, directory, session_id, exit_code, mode)
-         VALUES (?1, ?2, ?3, ?4, 'command')
+        "INSERT INTO history (command, directory, session_id, exit_code, duration_ms, mode)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'command')
          ON CONFLICT (command, directory, session_id) DO UPDATE
          SET timestamp = (strftime('%s', 'now')),
-             exit_code = excluded.exit_code",
-        params![command, directory, session_id, exit_code],
+             exit_code = excluded.exit_code,
+             duration_ms = excluded.duration_ms",
+        params![command, directory, session_id, exit_code, stored_duration(duration_ms)],
     )?;
     let id: i64 = conn.query_row(
         "SELECT id FROM history WHERE command = ?1 AND directory = ?2 AND session_id = ?3",
@@ -5446,11 +5543,12 @@ fn record_with_output(
     directory: &str,
     session_id: &str,
     exit_code: i32,
+    duration_ms: Option<u64>,
     output: &str,
 ) -> anyhow::Result<()> {
     // Immediate, so that a concurrent writer is waited for.
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    let history_id = upsert_history_row(&tx, command, directory, session_id, exit_code)?;
+    let history_id = upsert_history_row(&tx, command, directory, session_id, exit_code, duration_ms)?;
     store_output(&tx, history_id, output)?;
     tx.commit()?;
     Ok(())
@@ -6125,6 +6223,9 @@ fn split_fields(fields: &[String]) -> (Vec<String>, Vec<String>) {
                 raw.push("timestamp".to_string());
                 have_timestamp = true;
             }
+            if f == "duration" && !raw.iter().any(|r| r == "duration_ms") {
+                raw.push("duration_ms".to_string());
+            }
             if f == "base" && !have_directory {
                 raw.push("directory".to_string());
                 have_directory = true;
@@ -6158,6 +6259,8 @@ const KNOWN_RAW_FIELDS: &[&str] = &[
     "mode",
     "comment",
     "output",
+    "host",
+    "duration_ms",
 ];
 
 /// Return the SQL expression for a conceptual field name, qualifying
@@ -6172,13 +6275,18 @@ fn qualify_field(name: &str) -> String {
     match name {
         "comment" => "c.comment".to_string(),
         "output" => "o.output".to_string(),
+        // NULL is this machine.
+        "host" => format!(
+            "COALESCE(h.host, '{}')",
+            crate::util::local_host_label().replace('\'', "''")
+        ),
         _ => format!("h.{}", name),
     }
 }
 
 /// Reserved field names that are computed in Rust from the raw columns
-/// (`timestamp`, `directory`) rather than read directly from the table.
-const DERIVED_FIELDS: &[&str] = &["time", "diff", "base"];
+/// (`timestamp`, `directory`, `duration_ms`) rather than read directly from the table.
+const DERIVED_FIELDS: &[&str] = &["time", "diff", "base", "duration"];
 
 /// Produce the value for a single derived field, given the raw row.
 /// `raw_row` is the (raw_field, value) pairs in the order of the SQL select.
@@ -6200,6 +6308,12 @@ fn compute_derived(name: &str, raw_row: &[(String, String)]) -> String {
             .iter()
             .find(|(k, _)| k.as_str() == "directory")
             .map(|(_, v)| format_base(v))
+            .unwrap_or_else(|| "N/A".to_string()),
+        "duration" => raw_row
+            .iter()
+            .find(|(k, _)| k.as_str() == "duration_ms")
+            .and_then(|(_, v)| v.parse::<i64>().ok())
+            .map(crate::util::format_duration_ms)
             .unwrap_or_else(|| "N/A".to_string()),
         _ => "N/A".to_string(),
     }
@@ -6224,7 +6338,7 @@ fn format_base(path: &str) -> String {
 /// Field names whose values should be right-aligned (padded with leading
 /// spaces) so columns line up. Both are numeric/short-code and padding
 /// does not corrupt the visible content.
-const PADDED_FIELDS: &[&str] = &["timestamp", "diff"];
+const PADDED_FIELDS: &[&str] = &["timestamp", "diff", "duration", "duration_ms"];
 
 /// Right-pad each cell in every row to the maximum width of its column,
 /// but only for field names in PADDED_FIELDS. Other fields (text like
@@ -6886,8 +7000,9 @@ fn import_history_rows(
         // returns NULL if any argument is NULL.
         conn.execute(
             "INSERT INTO history \
-                 (command, directory, session_id, exit_code, timestamp, mode, host, changed_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+                 (command, directory, session_id, exit_code, timestamp, mode, host, changed_at, \
+                  duration_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
              ON CONFLICT (command, directory, session_id) DO UPDATE \
              SET changed_at = CASE WHEN excluded.timestamp > COALESCE(timestamp, 0) \
                                    THEN excluded.changed_at ELSE changed_at END, \
@@ -6895,6 +7010,11 @@ fn import_history_rows(
                                   THEN excluded.exit_code ELSE exit_code END, \
                  mode = CASE WHEN excluded.timestamp >= COALESCE(timestamp, 0) \
                              THEN excluded.mode ELSE mode END, \
+                 duration_ms = CASE WHEN excluded.timestamp > COALESCE(timestamp, 0) \
+                                    THEN excluded.duration_ms \
+                                    ELSE COALESCE(duration_ms, \
+                                         CASE WHEN excluded.timestamp = timestamp \
+                                              THEN excluded.duration_ms END) END, \
                  timestamp = MAX(COALESCE(timestamp, 0), excluded.timestamp)",
             params![
                 row.command,
@@ -6905,6 +7025,7 @@ fn import_history_rows(
                 row.mode,
                 host,
                 now,
+                row.duration_ms,
             ],
         )?;
 
@@ -6998,7 +7119,7 @@ fn build_export(
     let sql = format!(
         "SELECT h.id, h.command, h.directory, h.session_id, \
                 h.exit_code, h.timestamp, h.mode, \
-                c.comment, {output_column}, h.host \
+                c.comment, {output_column}, h.host, h.duration_ms \
          FROM history h \
          LEFT JOIN command_comments c ON h.command = c.command \
          LEFT JOIN history_output o ON h.id = o.history_id \
@@ -7029,6 +7150,7 @@ fn build_export(
             host: row
                 .get::<_, Option<String>>(9)?
                 .or_else(|| Some(local_host.to_string()).filter(|h| !h.is_empty())),
+            duration_ms: row.get::<_, Option<i64>>(10)?,
         })
     })?;
     let mut history = Vec::new();
@@ -7228,6 +7350,13 @@ fn init_db() -> anyhow::Result<Connection> {
     // Detached `record-source` processes can write at the same moment
     // as the prompt's `add`, so wait for the lock instead of failing.
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    init_schema(&conn)?;
+    Ok(conn)
+}
+
+/// Create whatever `conn` doesn't have yet of the schema, and bring an
+/// older one up to date.
+fn init_schema(conn: &Connection) -> anyhow::Result<()> {
     conn.execute(
         "CREATE TABLE IF NOT EXISTS history (
             id INTEGER PRIMARY KEY,
@@ -7356,19 +7485,19 @@ fn init_db() -> anyhow::Result<Connection> {
     // uses) when the stored DDL predates `deleted`. Runs AFTER the
     // index creation above so the index is recreated on the final
     // table shape.
-    migrate_file_events_deleted(&conn)?;
+    migrate_file_events_deleted(conn)?;
     // If an older database still has the per-row comment column from
     // a previous schema, migrate those comments into the global
     // command_comments table and then drop the column.
-    migrate_history_comment_column(&conn)?;
+    migrate_history_comment_column(conn)?;
     // If an older database is missing the `mode` column, add it.
-    migrate_history_mode_column(&conn)?;
+    migrate_history_mode_column(conn)?;
     // Same for `host`/`changed_at` (see
     // `migrate_history_sync_columns`). Must run after
     // `migrate_history_comment_column`, whose table rebuild doesn't
     // know about these columns.
-    migrate_history_sync_columns(&conn)?;
-    crate::sync::ensure_sync_peers_table(&conn)?;
+    migrate_history_sync_columns(conn)?;
+    crate::sync::ensure_sync_peers_table(conn)?;
     // Called AFTER both migrations above, not alongside
     // `idx_history_dedup` earlier in this function:
     // `migrate_history_comment_column` recreates the `history`
@@ -7382,9 +7511,9 @@ fn init_db() -> anyhow::Result<Connection> {
     // they exist regardless of which path a given database took;
     // `IF NOT EXISTS` makes this a no-op on every subsequent
     // launch.
-    ensure_history_performance_indexes(&conn)?;
-    crate::sources::ensure_sources_table(&conn)?;
-    Ok(conn)
+    ensure_history_performance_indexes(conn)?;
+    crate::sources::ensure_sources_table(conn)?;
+    Ok(())
 }
 
 /// Three indexes covering the main history fetch (`App::fetch`,
@@ -8286,6 +8415,13 @@ fn parse_time_bound(s: &str) -> Result<i64, String> {
 /// text, so the remote side can measure an age on its own clock.
 fn parse_since_arg(s: &str) -> Result<String, String> {
     parse_time_bound(s).map(|_| s.trim().to_string())
+}
+
+/// `search --longer-than`, in milliseconds.
+fn parse_longer_than(s: &str) -> Result<i64, String> {
+    parse_duration_to_secs(s)
+        .map(|secs| secs * 1000)
+        .map_err(|_| "expected a duration such as \"30s\", \"5m\" or \"1h30m\"".to_string())
 }
 
 fn parse_time_bound_at(s: &str, now: i64) -> Result<i64, String> {
@@ -9218,13 +9354,16 @@ fn migrate_history_mode_column(conn: &Connection) -> anyhow::Result<()> {
 /// machine's own history foreign. `export` fills NULL in with this
 /// machine's [`crate::util::host_label`], and `import` maps that label
 /// back to NULL (see [`import_history_rows`]).
+///
+/// `duration_ms` is how long the last run took; NULL when that isn't
+/// known, as for everything recorded before the column existed.
 fn migrate_history_sync_columns(conn: &Connection) -> anyhow::Result<()> {
     let mut stmt = conn.prepare("PRAGMA table_info(history)")?;
     let names: Vec<String> = stmt
         .query_map([], |row| row.get::<_, String>(1))?
         .filter_map(|n| n.ok())
         .collect();
-    for (column, decl) in [("host", "TEXT"), ("changed_at", "INTEGER")] {
+    for (column, decl) in [("host", "TEXT"), ("changed_at", "INTEGER"), ("duration_ms", "INTEGER")] {
         if !names.iter().any(|n| n == column) {
             conn.execute(&format!("ALTER TABLE history ADD COLUMN {column} {decl}"), [])?;
         }
@@ -9716,6 +9855,7 @@ fn run_command(args: Args) -> anyhow::Result<()> {
         Commands::Add {
             command,
             exit_code,
+            duration_ms,
             comment,
         } => {
             let project_cfg = Config::load();
@@ -9771,19 +9911,12 @@ fn run_command(args: Args) -> anyhow::Result<()> {
             }
 
             // Atomic upsert: if (command, directory, session_id) already
-            // exists, refresh its timestamp and exit_code; otherwise
+            // exists, refresh its timestamp, exit_code and duration; otherwise
             // insert a new row. The unique index idx_history_dedup is
             // the conflict target. Comments live in a separate global
             // table keyed only by command, so this statement never
             // touches them.
-            conn.execute(
-                "INSERT INTO history (command, directory, session_id, exit_code)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (command, directory, session_id) DO UPDATE
-                 SET timestamp = (strftime('%s', 'now')),
-                     exit_code = excluded.exit_code",
-                params![command, pwd, session_id, exit_code],
-            )?;
+            upsert_history_row(&conn, &command, &pwd, &session_id, exit_code, duration_ms)?;
 
             // If a comment was explicitly supplied, store it globally
             // for this command text.
@@ -9944,6 +10077,7 @@ fn run_command(args: Args) -> anyhow::Result<()> {
             directory,
             session,
             exit_code,
+            filter,
             fields,
             limit,
             no_highlight,
@@ -9984,7 +10118,7 @@ fn run_command(args: Args) -> anyhow::Result<()> {
             let directory_canonical = directory
                 .as_deref()
                 .map(crate::util::canonicalize_directory);
-            let (mut where_clause, params) = build_search_where_clause(
+            let (mut where_clause, mut params) = build_search_where_clause(
                 query_ref,
                 directory_canonical,
                 session,
@@ -9998,9 +10132,10 @@ fn run_command(args: Args) -> anyhow::Result<()> {
             {
                 where_clause = where_clause.replace("h.command LIKE", "+h.command LIKE");
             }
+            filter.apply(&mut where_clause, &mut params);
             sql.push_str(&where_clause);
 
-            append_order_and_limit(&mut sql, limit.unwrap_or(100));
+            filter.order_and_limit(&mut sql, limit.unwrap_or(100));
 
             let raw_names: Vec<String> = raw_fields.clone();
             let mut stmt = conn.prepare(&sql)?;
@@ -10038,6 +10173,7 @@ fn run_command(args: Args) -> anyhow::Result<()> {
             directory,
             session,
             exit_code,
+            filter,
             fields,
             limit,
             no_highlight,
@@ -10062,16 +10198,17 @@ fn run_command(args: Args) -> anyhow::Result<()> {
             let directory_canonical = directory
                 .as_deref()
                 .map(crate::util::canonicalize_directory);
-            let (where_clause, params) = build_search_where_clause(
+            let (mut where_clause, mut params) = build_search_where_clause(
                 query_ref,
                 directory_canonical,
                 session,
                 exit_code.as_deref(),
                 false,
             );
+            filter.apply(&mut where_clause, &mut params);
             sql.push_str(&where_clause);
 
-            append_order_and_limit(&mut sql, limit.unwrap_or(1000));
+            filter.order_and_limit(&mut sql, limit.unwrap_or(1000));
 
             let raw_names: Vec<String> = raw_fields.clone();
             let mut stmt = conn.prepare(&sql)?;
@@ -10454,7 +10591,9 @@ fn run_command(args: Args) -> anyhow::Result<()> {
             let cfg = Config::load();
             let joined = command.join(" ");
             let max_lines = cfg.capture_lines_for(&joined);
+            let start = std::time::Instant::now();
             let (command_str, exit_code, output) = capture_command_output(&command, max_lines)?;
+            let duration_ms = u64::try_from(start.elapsed().as_millis()).ok();
 
             // Echo the command output to the terminal so capture feels
             // like a normal execution.
@@ -10469,12 +10608,15 @@ fn run_command(args: Args) -> anyhow::Result<()> {
             let pwd = crate::util::current_directory_for_storage();
             let session_id =
                 env::var("SMART_HISTORY_SESSION").unwrap_or_else(|_| "default".to_string());
-            record_with_output(&conn, &command_str, &pwd, &session_id, exit_code, &output)?;
+            record_with_output(
+                &conn, &command_str, &pwd, &session_id, exit_code, duration_ms, &output,
+            )?;
         }
         Commands::CaptureTmux {
             command,
             file,
             exit_code,
+            duration_ms,
         } => {
             // If the capture log file does not exist there is nothing
             // to capture. The caller (the zsh precmd hook) is expected
@@ -10499,9 +10641,9 @@ fn run_command(args: Args) -> anyhow::Result<()> {
             let session_id =
                 env::var("SMART_HISTORY_SESSION").unwrap_or_else(|_| "default".to_string());
             track_project_for_pwd(&conn, &cfg, &pwd)?;
-            record_with_output(&conn, &command, &pwd, &session_id, exit_code, &output)?;
+            record_with_output(&conn, &command, &pwd, &session_id, exit_code, duration_ms, &output)?;
         }
-        Commands::CaptureHerdr { command, exit_code } => {
+        Commands::CaptureHerdr { command, exit_code, duration_ms } => {
             let cfg = Config::load();
             if cfg.ignores(&command) {
                 return Ok(());
@@ -10522,7 +10664,7 @@ fn run_command(args: Args) -> anyhow::Result<()> {
                 let session_id =
                     env::var("SMART_HISTORY_SESSION").unwrap_or_else(|_| "default".to_string());
                 track_project_for_pwd(&conn, &cfg, &pwd)?;
-                upsert_history_row(&conn, &command, &pwd, &session_id, exit_code)?;
+                upsert_history_row(&conn, &command, &pwd, &session_id, exit_code, duration_ms)?;
                 return Ok(());
             }
             let output = if cfg.ignore_capture(&command) {
@@ -10611,7 +10753,7 @@ fn run_command(args: Args) -> anyhow::Result<()> {
             let session_id =
                 env::var("SMART_HISTORY_SESSION").unwrap_or_else(|_| "default".to_string());
             track_project_for_pwd(&conn, &cfg, &pwd)?;
-            record_with_output(&conn, &command, &pwd, &session_id, exit_code, &output)?;
+            record_with_output(&conn, &command, &pwd, &session_id, exit_code, duration_ms, &output)?;
         }
         Commands::Rex { action } => {
             let result = match action {

@@ -125,6 +125,19 @@ pub fn escape_field_for_output(s: &str) -> String {
     s.replace('\n', "\\n").replace('\r', "\\r")
 }
 
+/// How long a command ran: `340ms`, `3.2s`, `45s`, `2m05s`, `1h10m`.
+pub fn format_duration_ms(ms: i64) -> String {
+    let ms = ms.max(0);
+    let secs = ms / 1000;
+    match secs {
+        0 => format!("{ms}ms"),
+        1..=9 => format!("{secs}.{}s", ms % 1000 / 100),
+        10..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m{:02}s", secs / 60, secs % 60),
+        _ => format!("{}h{:02}m", secs / 3600, secs % 3600 / 60),
+    }
+}
+
 /// Human-readable difference between `epoch` and now, using the largest
 /// non-zero unit. Ladder (with short unit suffixes):
 ///   year   -> "1y", 2y, ...
