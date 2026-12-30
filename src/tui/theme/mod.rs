@@ -623,7 +623,7 @@ impl SelectedTheme {
 /// theme variant, and by the zsh dropdown's `bat --theme=light` /
 /// `--theme=dark` selection, so syntax-highlighted source previews
 /// match the active theme's background either way.
-fn is_color_light(color: Color) -> bool {
+pub(crate) fn is_color_light(color: Color) -> bool {
     if let Color::Rgb(r, g, b) = color {
         let brightness = (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000;
         brightness > 127
@@ -674,7 +674,7 @@ pub(crate) fn derive_dimmer(fg: Color, bg: Color) -> Color {
 /// terminal. Quantizing once here means the whole UI degrades to the
 /// nearest palette entry instead of every renderer separately
 /// guessing.
-fn supports_truecolor() -> bool {
+pub(crate) fn supports_truecolor() -> bool {
     // Any of these means the terminal advertises 24-bit.
     if let Ok(ct) = std::env::var("COLORTERM") {
         let ct = ct.to_ascii_lowercase();
