@@ -1048,6 +1048,15 @@ wrong. Nothing is downloaded at any other time. `smarthistory specs status` show
 what is installed. Without it, or for a tool it doesn't cover, the dropdown shows
 history only.
 
+**Your own specs** are read from figxit's folder for them,
+`~/.config/figxit/specs/<tool>/` (or `$FIGXIT_USER_SPECS/<tool>/`), and used
+instead of the published spec of that tool. They work without
+`smarthistory specs update` too, and changes count from the next key on. Each folder
+has a `generated.json`, and optionally an `edits.json` and a `source.json`, as
+`figxit specs new` writes them. figxit's older `<tool>.js` files are programs and
+aren't read. `smarthistory specs status` lists your specs with what is wrong in
+them; a spec that can't be read is skipped in favor of the published one.
+
 Options that only some versions of a tool have are listed without checking your
 version.
 

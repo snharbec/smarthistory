@@ -20,6 +20,9 @@ All notable changes to this project will be documented in this file.
   [figxit-specs](https://github.com/en3sis/figxit-specs). Branches, hosts and
   other values that take a command are fetched in the background;
   `complete.live=off` turns that off.
+- zsh: `complete.enabled=on` also uses your own specs from figxit's folder,
+  `~/.config/figxit/specs`, in place of the published ones.
+  `smarthistory specs status` checks them.
 - zsh: `dropdown.limit=auto` sizes the live dropdown to the terminal.
 
 ### Changed

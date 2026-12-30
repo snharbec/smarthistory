@@ -611,7 +611,7 @@ typeset -g _smarthistory_history_above=0
 [[ "$(_smarthistory_run config get dropdown.historyposition 2>/dev/null)" == "above" ]] \
     && _smarthistory_history_above=1
 # Whether the live dropdown also suggests subcommands, options and values
-# (`complete.enabled=on`, needs `smarthistory specs update` once), below
+# (`complete.enabled=on`, needs `smarthistory specs update` or own specs), below
 # at most `complete.history` history rows.
 typeset -g _smarthistory_complete_enabled=0
 typeset -gi _smarthistory_complete_history=3

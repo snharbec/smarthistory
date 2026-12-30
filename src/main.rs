@@ -1077,7 +1077,8 @@ enum SpecsAction {
     /// Download the current specs (about 8 MB, from
     /// github.com/en3sis/figxit-specs) and check their signature.
     Update,
-    /// Show which specs are installed.
+    /// Show which specs are installed, and check your own ones in
+    /// ~/.config/figxit/specs.
     Status,
 }
 

@@ -7,7 +7,7 @@
 
 pub(crate) mod values;
 
-use crate::specs::{Arg, Choice, Command, OneOrMany, Opt, SpecFile, Value, names};
+use crate::specs::{Arg, Choice, Command, OneOrMany, Opt, Catalog, Value, names};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -161,7 +161,7 @@ struct Level {
 
 impl Level {
     /// `command` with what its `like` refers to filled in.
-    fn new(mut command: Command, file: &mut SpecFile, outer: &Values) -> Level {
+    fn new(mut command: Command, file: &mut Catalog, outer: &Values) -> Level {
         let mut values = std::mem::take(&mut command.values);
         // Bounded, in case two specs refer to each other.
         for _ in 0..4 {
@@ -227,7 +227,7 @@ impl Position {
         self.options().find(|(key, ..)| names(key).any(|n| n == name))
     }
 
-    fn read(words: &[Word], file: &mut SpecFile, context: &Context) -> Option<Position> {
+    fn read(words: &[Word], file: &mut Catalog, context: &Context) -> Option<Position> {
         let tool = words.first()?.text.rsplit('/').next()?;
         let none = Values::default();
         let spec = file.command(tool)?;
@@ -263,7 +263,7 @@ impl Position {
         rows.into_iter().find(|r| r.name == word && !r.expands.starts_with('!')).map(|r| r.expands)
     }
 
-    fn step(&mut self, word: &str, file: &mut SpecFile) {
+    fn step(&mut self, word: &str, file: &mut Catalog) {
         if let Some(due) = self.due.first() {
             let (optional, many) = (due.optional, due.many);
             if !((optional || many) && word.starts_with('-')) {
@@ -557,7 +557,7 @@ fn rank(name: &str, typed: &str) -> Option<u8> {
 pub(crate) fn complete(
     line: &str,
     alias: Option<&str>,
-    file: &mut SpecFile,
+    file: &mut Catalog,
     limit: usize,
     context: &Context,
 ) -> (String, Vec<Suggestion>) {
@@ -578,7 +578,7 @@ pub(crate) fn complete(
 fn suggest(
     line: &str,
     alias: Option<&str>,
-    file: &mut SpecFile,
+    file: &mut Catalog,
     limit: usize,
     context: &Context,
 ) -> (String, Vec<Suggestion>) {
@@ -712,7 +712,7 @@ fn suggest(
 pub(crate) fn print(line: &str, alias: Option<&str>, limit: usize, live: Live) {
     use std::fmt::Write;
     // No specs, no suggestions: the dropdown then shows history only.
-    let Ok(mut file) = SpecFile::open(&crate::specs::path()) else { return };
+    let mut file = Catalog::open(&crate::specs::path(), crate::specs::personal_dir());
     let socket = crate::shell_server::socket_path();
     // Private to the user, or not used at all.
     let private = crate::shell_server::prepare_socket_dir(&socket).is_ok();
@@ -805,7 +805,7 @@ mod tests {
             Context { live, cwd: folder.clone(), home: folder, cache, pending: RefCell::default() }
         }
         fn run(&self, line: &str, alias: Option<&str>, context: &Context) -> Vec<Suggestion> {
-            complete(line, alias, &mut SpecFile::open(&self.0).unwrap(), 100, context).1
+            complete(line, alias, &mut Catalog::open(&self.0, self.0.with_extension("own")), 100, context).1
         }
         fn lines(&self, line: &str) -> Vec<String> {
             self.all(line, None).into_iter().map(|s| s.line).collect()
@@ -816,6 +816,7 @@ mod tests {
             let _ = std::fs::remove_file(&self.0);
             let _ = std::fs::remove_dir_all(self.0.with_extension("d"));
             let _ = std::fs::remove_dir_all(self.0.with_extension("cache"));
+            let _ = std::fs::remove_dir_all(self.0.with_extension("own"));
         }
     }
 
@@ -946,5 +947,36 @@ mod tests {
     fn leaves_lines_alone_that_the_widget_would_garble() {
         let specs = Specs::new("garble");
         assert!(specs.lines("echo 'a\\nb'; git c").is_empty());
+    }
+
+    #[test]
+    fn personal_specs_come_first() {
+        let specs = Specs::new("personal");
+        let own = |tool: &str, file: &str, json: &str| {
+            let folder = specs.0.with_extension("own").join(tool);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(file), json).unwrap();
+        };
+        own("mine", "generated.json", r#"{"name":"mine","commands":{"go":{"args":[{"name":"WHERE"}]}}}"#);
+        own("mine", "edits.json", r#"{"values":{"w":{"choices":["here","there"]}},"edit":{"go":{"args":[{"values":["w"]}]}}}"#);
+        assert_eq!(specs.lines("mine "), ["mine go "]);
+        assert_eq!(specs.lines("mine go t"), ["mine go there"]);
+
+        own("paint", "generated.json", r#"{"name":"paint","commands":{"wall":{}}}"#);
+        assert_eq!(specs.lines("paint "), ["paint wall"], "instead of the published one");
+        assert!(specs.lines("git ch").contains(&"git checkout ".to_string()), "others stay");
+
+        // What can't be used leaves the published one.
+        own("paint", "edits.json", "{");
+        assert!(specs.lines("paint ").contains(&"paint b".to_string()));
+        std::fs::remove_file(specs.0.with_extension("own").join("paint/edits.json")).unwrap();
+        let other = if cfg!(target_os = "macos") { "linux" } else { "macos" };
+        own("paint", "source.json", &format!(r#"{{"os":"{other}"}}"#));
+        assert!(specs.lines("paint ").contains(&"paint b".to_string()));
+
+        // They work without the published ones.
+        std::fs::remove_file(&specs.0).unwrap();
+        assert_eq!(specs.lines("mine "), ["mine go "]);
+        assert!(specs.lines("git ch").is_empty());
     }
 }
