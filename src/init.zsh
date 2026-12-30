@@ -4290,6 +4290,16 @@ bindkey '^[[B' _smarthistory_down_history
 # → walk smarthistory's match list like the arrows do.
 bindkey '^N' _smarthistory_down_history
 bindkey '^P' _smarthistory_up_history
+# zsh's own Tab menu (`menu select`) has its own keymap, with only the
+# arrows bound. A key missing there leaves the menu and runs its normal
+# widget, so with the two bindings above Ctrl-N / Ctrl-P would replace
+# the line with a history entry. The keymap exists once `complist` is
+# loaded, which zsh may otherwise do only at the first menu. Keys the
+# user has already bound there are kept.
+if zmodload -i zsh/complist 2>/dev/null; then
+    [[ "$(bindkey -M menuselect '^N')" == *undefined-key ]] && bindkey -M menuselect '^N' down-line-or-history
+    [[ "$(bindkey -M menuselect '^P')" == *undefined-key ]] && bindkey -M menuselect '^P' up-line-or-history
+fi
 # Same terminfo + symbolic + raw redundancy for the dropdown's
 # Right/Left widgets (registered earlier, in the dropdown-enabled
 # block above, via plain `zle -N` — only the actual key bindings live

@@ -14176,7 +14176,13 @@ fn handle_picker_lock_key(
         }
         return Some(false);
     }
-    let action = action_for_key(&app.bindings, &key, crate::tui::mode::active_mode(app))?;
+    // `Ctrl-N` / `Ctrl-P` move through the candidates, as in every other
+    // completion list, instead of recalling earlier queries.
+    let action = match action_for_key(&app.bindings, &key, crate::tui::mode::active_mode(app))? {
+        Action::NextHistory => Action::Down,
+        Action::PreviousHistory => Action::Up,
+        action => action,
+    };
     match action {
         Action::Run | Action::EditStart | Action::EditEnd => {
             confirm_selection(app);
@@ -18067,8 +18073,8 @@ pub(crate) fn handle_note_create_completion_key(
     // the selection down / up, same as the arrow keys — Tab is what
     // opened the menu in the first place, so it stays the natural
     // "next" key instead of doing nothing once the menu is up.
-    // There are no vim-style `j`/`k`/`n`/`p` shortcuts here (unlike
-    // the main `CompletionMenu`): those letters are valid narrowing
+    // `Ctrl-N` / `Ctrl-P` do the same. There are no plain `j`/`k`
+    // shortcuts here (unlike the main `CompletionMenu`): those letters are valid narrowing
     // text, and since printable characters live-narrow the list
     // (see the `KeyCode::Char` arm below), treating them as
     // navigation instead would make it impossible to search for a
@@ -18079,7 +18085,12 @@ pub(crate) fn handle_note_create_completion_key(
         .and_then(|d| d.completion.as_ref())
         .map(|c| c.candidates.len())
         .unwrap_or(0);
-    match key.code {
+    let code = match key.code {
+        KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => KeyCode::Down,
+        KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => KeyCode::Up,
+        code => code,
+    };
+    match code {
         KeyCode::Up | KeyCode::BackTab => {
             if let Some(ref mut dialog) = app.note_create
                 && let Some(ref mut menu) = dialog.completion

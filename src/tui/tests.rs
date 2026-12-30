@@ -33271,6 +33271,15 @@ fn note_create_completion_tab_shift_tab_move_selection() {
             .unwrap();
         assert_eq!(m.selected, 0, "Shift-Tab is clamped at 0 (no wrap-around)");
     }
+    // Ctrl-N / Ctrl-P do the same as Down / Up.
+    for (key, expected) in [('n', 1), ('n', 2), ('p', 1)] {
+        crate::tui::handle_note_create_completion_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL),
+        );
+        let m = app.note_create.as_ref().unwrap().completion.as_ref().unwrap();
+        assert_eq!(m.selected, expected, "Ctrl-{key}");
+    }
 }
 
 #[test]
@@ -34276,6 +34285,34 @@ fn file_picker_ctrl_a_selects_all_not_help() {
     );
     assert_eq!(app.marked_ids.len(), 1, "Ctrl-A should mark the one visible row");
     assert!(!app.is_help_viewing(), "Ctrl-A must not open the help overlay while locked");
+}
+
+/// `Ctrl-N` / `Ctrl-P` move like `Down` / `Up` in the locked pickers and
+/// leave the query alone, rather than recalling an earlier one.
+#[test]
+fn locked_pickers_ctrl_n_and_ctrl_p_move_the_selection() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let rows = || (1..=3).map(|i| file_picker_row(-i, &format!("/tmp/{i}.txt"))).collect::<Vec<_>>();
+    let mut files = file_picker_locked_app_with_rows(rows());
+    files.query = files.query_prefixes.files.to_string();
+    let mut processes = file_picker_locked_app_with_rows(rows());
+    processes.file_picker_lock = None;
+    processes.process_picker_lock = Some(ProcessPickerLock { prefix: processes.query_prefixes.processes });
+    processes.query = processes.query_prefixes.processes.to_string();
+    for mut app in [files, processes] {
+        app.list_state.select(Some(1));
+        let query = app.query.clone();
+        let mut press = |code, modifiers| {
+            handle_key(&mut app, KeyEvent::new(code, modifiers));
+            assert_eq!(app.query, query);
+            app.list_state.selected()
+        };
+        let down = press(KeyCode::Down, KeyModifiers::NONE);
+        assert_ne!(down, Some(1));
+        assert_eq!(press(KeyCode::Up, KeyModifiers::NONE), Some(1));
+        assert_eq!(press(KeyCode::Char('n'), KeyModifiers::CONTROL), down);
+        assert_eq!(press(KeyCode::Char('p'), KeyModifiers::CONTROL), Some(1));
+    }
 }
 
 /// Enter inside a locked picker session confirms the selection
