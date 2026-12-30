@@ -224,6 +224,33 @@ pub fn escape_glob(s: &str) -> String {
     out
 }
 
+/// Whether `pattern` matches the whole `text`; `*` stands for any text and
+/// `?` for one character.
+pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0, 0);
+    // Where to go on when a character doesn't fit: after the last `*`,
+    // which then takes one more. Earlier ones never need to change.
+    let mut star = None;
+    while ti < t.len() {
+        if p.get(pi) == Some(&'*') {
+            star = Some((pi + 1, ti));
+            pi += 1;
+        } else if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if let Some((after, taken)) = star {
+            star = Some((after, taken + 1));
+            pi = after;
+            ti = taken + 1;
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|c| *c == '*')
+}
+
 /// Canonicalize a directory path the
 /// way the rest of smarthistory
 /// expects it to be stored and

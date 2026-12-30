@@ -8866,6 +8866,9 @@ impl App {
             crate::util::canonicalize_directory(&std::env::var("PWD").unwrap_or_default());
         let session_id = std::env::var("SMART_HISTORY_SESSION").unwrap_or_default();
         let insert_result: anyhow::Result<()> = (|| {
+            if crate::Config::load().ignores(&view.corrected_command) {
+                return Ok(());
+            }
             self.conn.execute(
                 "INSERT INTO history (command, directory, session_id, exit_code, mode) \
                  VALUES (?1, ?2, ?3, -1, 'command') \

@@ -227,7 +227,7 @@ pub(crate) fn sync(conn: &Connection, host: &str, opts: &SyncOptions) -> anyhow:
             remote.push_str(&format!(" --exclude-host {}", quote(&local_host)));
         }
         let reply = run_remote(host, &remote, None)?;
-        let export: HistoryExport = serde_json::from_slice(&reply).with_context(|| {
+        let mut export: HistoryExport = serde_json::from_slice(&reply).with_context(|| {
             format!("{host} didn't answer with a smarthistory export (is it up to date there?)")
         })?;
         if let Some(peer) = export.exported_by.as_deref()
@@ -236,6 +236,7 @@ pub(crate) fn sync(conn: &Connection, host: &str, opts: &SyncOptions) -> anyhow:
         {
             return Err(same_host_error(host, &local_host));
         }
+        export.drop_ignored(&crate::Config::load());
         // Keep this machine's comments: without a modified time there's
         // no telling which side's text is newer.
         let stats = apply_import(conn, &export, &local_host, true)?;

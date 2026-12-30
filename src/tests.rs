@@ -1645,6 +1645,39 @@ file2
     }
 
     #[test]
+    fn ignored_commands_match_as_a_whole_in_any_case() {
+        let mut cfg = Config::default();
+        assert!(!cfg.ignores("ls"), "nothing by default");
+        cfg.parse_multi(&["history.ignore=*token=*\nhistory.ignore = pass *\nhistory.ignore=ls\n"]);
+        assert!(cfg.ignores("export API_TOKEN=abc"));
+        assert!(cfg.ignores("cd x\nexport token=abc"), "in a later line");
+        assert!(cfg.ignores("pass show mail"));
+        assert!(cfg.ignores("ls "), "as typed, with a space at the end");
+        for command in ["ls -l", "passwd root", "git commit -m 'pass on'", "echo token"] {
+            assert!(!cfg.ignores(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_for_everything_is_not_used() {
+        let mut cfg = Config::default();
+        // A `#` starts a comment, so the first one is only a `*`.
+        cfg.parse_multi(&["history.ignore=*#secret\nhistory.ignore=\nhistory.ignore=**\n"]);
+        assert!(!cfg.ignores("git status") && !cfg.ignores(""));
+    }
+
+    #[test]
+    fn help_describes_every_command() {
+        let command = <Args as clap::CommandFactory>::command();
+        let about = |name: &str| command.find_subcommand(name).unwrap().get_about().unwrap().to_string();
+        assert!(about("serve").contains("dashboard"));
+        assert!(about("shell-server").contains("persistent shell server"));
+        for sub in command.get_subcommands().filter(|sub| !sub.is_hide_set()) {
+            assert!(sub.get_about().is_some(), "{} has no description", sub.get_name());
+        }
+    }
+
+    #[test]
     fn config_default_contains_file_view_commands() {
         let cfg = Config::default();
         for cmd in DEFAULT_FILE_VIEW_COMMANDS {

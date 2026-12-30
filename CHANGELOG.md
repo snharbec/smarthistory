@@ -31,6 +31,8 @@ All notable changes to this project will be documented in this file.
   in zsh's own `Tab` menu, where they replaced the line with a history entry, in
   the pickers of `globcomplete.enabled`, and in the tag and link list of the
   create-note dialog.
+- `history.ignore=<pattern>` in the config file: commands that match, such as
+  `*token=*`, are never recorded, imported or fetched by `sync`.
 
 ### Changed
 
@@ -81,6 +83,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `smarthistory --help` described `shell-server` as the web dashboard and didn't
+  describe `serve`.
 - Captured output, describe and question views: `End` and `Down` stopped two lines
   before the end, `PgDn` skipped two lines, and paging kept using the old height
   after the terminal was resized.

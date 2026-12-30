@@ -170,6 +170,9 @@ places:
    `git push` (with a leading space) and the precmd hook skips the DB write;
    `git push` (no space) is recorded normally.
 
+To leave out commands without having to think of the space, for example everything
+with a token in it, use [`history.ignore`](../configuration.md#historyignore).
+
 The convention is also honored by the `Ctrl-S` (next-probable-command) widget: a
 space-prefixed command is deliberately NOT remembered as
 `_smarthistory_last_cmd`, so the widget will not suggest a sensitive command as
