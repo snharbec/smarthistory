@@ -12007,10 +12007,7 @@ impl App {
         // Ctrl-D on a history entry is "remove this command from
         // my history" — keeping duplicates with the same text
         // would be confusing. We also delete the command's
-        // comment (if any) and its captured output rows (the
-        // `history_output` table is `ON DELETE CASCADE` in
-        // schema but SQLite doesn't enable FK enforcement by
-        // default, so we do the cleanup explicitly).
+        // comment (if any) and its captured output rows.
         if let Some(row) = self.selected_row() {
             let command = row.command.clone();
             // Delete the comment for this command (if any).
@@ -12018,22 +12015,12 @@ impl App {
             // unique command text, so this removes the comment
             // globally — the user's intent is to remove the
             // command entirely, not leave an orphaned comment.
-            self.conn.execute(
-                "DELETE FROM command_comments WHERE command = ?1",
-                params![&command],
+            crate::deletions::delete_comment(&self.conn, &command)?;
+            crate::deletions::delete_history(
+                &self.conn,
+                "SELECT id FROM history WHERE command = ?1",
+                &[&command],
             )?;
-            // Delete captured output for all history rows
-            // with this command (explicit cascade — SQLite's
-            // `ON DELETE CASCADE` is not active without
-            // `PRAGMA foreign_keys = ON`).
-            self.conn.execute(
-                "DELETE FROM history_output WHERE history_id IN \
-                 (SELECT id FROM history WHERE command = ?1)",
-                params![&command],
-            )?;
-            // Delete all history rows with the same command text.
-            self.conn
-                .execute("DELETE FROM history WHERE command = ?1", params![&command])?;
             self.refresh();
             self.refresh_labeled();
         }
@@ -12044,11 +12031,11 @@ impl App {
     fn delete_matching(&mut self) -> Result<()> {
         let (where_clause, params) = self.build_where();
         let sql = format!(
-            "DELETE FROM history WHERE id IN (SELECT h.id FROM history h LEFT JOIN command_comments c ON h.command = c.command{})",
+            "SELECT h.id FROM history h LEFT JOIN command_comments c ON h.command = c.command{}",
             where_clause
         );
         let params_ref: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
-        self.conn.execute(&sql, &params_ref[..])?;
+        crate::deletions::delete_history(&self.conn, &sql, &params_ref)?;
         self.refresh();
         self.refresh_labeled();
         self.confirm_delete = None;
@@ -12061,8 +12048,11 @@ impl App {
     /// prompts the user to confirm, then drops every
     /// command that was ever run in that directory.
     fn delete_directory(&mut self, dir: &str) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM history WHERE directory = ?1", params![dir])?;
+        crate::deletions::delete_history(
+            &self.conn,
+            "SELECT id FROM history WHERE directory = ?1",
+            &[&dir],
+        )?;
         self.refresh();
         self.refresh_labeled();
         self.confirm_delete = None;
@@ -12270,9 +12260,9 @@ impl App {
         // SQL, not a double-delete.
         let ids: Vec<i64> = self.marked_ids.iter().map(|(id, _)| *id).collect();
         let placeholders = vec!["?"; ids.len()].join(",");
-        let sql = format!("DELETE FROM history WHERE id IN ({})", placeholders);
-        self.conn
-            .execute(&sql, rusqlite::params_from_iter(ids.iter()))?;
+        let sql = format!("SELECT id FROM history WHERE id IN ({})", placeholders);
+        let params: Vec<&dyn rusqlite::ToSql> = ids.iter().map(|id| id as _).collect();
+        crate::deletions::delete_history(&self.conn, &sql, &params)?;
         self.marked_ids.clear();
         self.refresh();
         self.refresh_labeled();

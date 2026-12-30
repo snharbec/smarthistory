@@ -161,7 +161,7 @@ fn defaults_and_values_are_what_the_parser_takes() {
             Kind::Choice(all) => all[1..].iter().map(|(value, _)| value.to_string()).collect(),
             Kind::Number { word, .. } => {
                 let mut all = vec!["777".to_string()];
-                all.extend(word.map(str::to_string));
+                all.extend(word.filter(|word| *word != setting.default).map(str::to_string));
                 all
             }
             Kind::ExistingFile => vec![exe],

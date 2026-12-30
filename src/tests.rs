@@ -475,7 +475,7 @@
 
     #[test]
     fn delete_comment_removes_it_and_reports_true() {
-        let conn = search_test_db();
+        let conn = import_test_db();
         add_comment(&conn, "ls -la", "deploy").unwrap();
         assert!(delete_comment(&conn, "ls -la").unwrap());
         assert_eq!(resolve_comment(&conn, "deploy").unwrap(), None);
@@ -484,7 +484,7 @@
 
     #[test]
     fn delete_comment_on_missing_command_reports_false() {
-        let conn = search_test_db();
+        let conn = import_test_db();
         assert!(!delete_comment(&conn, "nope").unwrap());
     }
 
@@ -726,10 +726,12 @@
                 CommentExportRow {
                     command: "make".to_string(),
                     comment: "peer text".to_string(),
+                    updated_at: None,
                 },
                 CommentExportRow {
                     command: "ls".to_string(),
                     comment: "list".to_string(),
+                    updated_at: None,
                 },
             ],
             file_events: vec![],
@@ -737,6 +739,7 @@
             project_current: None,
             project_pause: None,
             sources: vec![],
+            deleted: vec![],
         };
         apply_import(&conn, &export, "here", true).unwrap();
         assert_eq!(comment_of(&conn, "make"), "edited here");
@@ -824,6 +827,7 @@
             &[CommentExportRow {
                 command: "never-run-command".to_string(),
                 comment: "RUST".to_string(),
+                updated_at: None,
             }],
             false,
         )
@@ -847,6 +851,7 @@
             &[CommentExportRow {
                 command: "ls -la".to_string(),
                 comment: "first".to_string(),
+                updated_at: None,
             }],
             false,
         )
@@ -856,6 +861,7 @@
             &[CommentExportRow {
                 command: "ls -la".to_string(),
                 comment: "second".to_string(),
+                updated_at: None,
             }],
             false,
         )
