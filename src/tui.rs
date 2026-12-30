@@ -1762,6 +1762,13 @@ pub(crate) struct App {
     pane_cmdlines_spawned_for_snapshot: Option<u64>,
     /// Background updates, including independent replies from Rex hosts.
     live_panes_request: Option<mpsc::Receiver<crate::multiplexer::PaneUpdate>>,
+    /// More input is already queued behind the character being typed
+    /// (a paste, fast typing), so its search can wait. Set by
+    /// `run_loop` around that one key only.
+    more_input_queued: bool,
+    /// A search was put off because of `more_input_queued`; the rows
+    /// don't match the query until `run_deferred_search`.
+    search_deferred: bool,
     /// Unfiltered snapshot, retained across query and configuration changes.
     pane_snapshot: Option<Vec<crate::multiplexer::CurrentPaneInfo>>,
     /// herdr pane cmdlines from the cached snapshot (pane id → cmdline),
@@ -2647,6 +2654,33 @@ fn query_mode_char(query: &str, prefixes: &crate::QueryPrefixes) -> char {
 }
 
 impl App {
+    /// A background job is running whose result `run_loop` will collect
+    /// and show. The host monitor isn't one: it never finishes, so
+    /// `process_host_reachability` reports its changes instead.
+    fn background_work_pending(&self) -> bool {
+        self.llm_request.is_some()
+            || self.jira_request.is_some()
+            || self.jira_comments_request.is_some()
+            || self.jira_add_comment_request.is_some()
+            || self.create_jira_issue_request.is_some()
+            || self.jira_prefill_fetch_request.is_some()
+            || self.jira_template_fetch_request.is_some()
+            || self.files_state.request.is_some()
+            || self.paperless_state.request.is_some()
+            || self.browser_state.request.is_some()
+            || self.ag_state.request.is_some()
+            || self.segments_state.request.is_some()
+            || self.similar_state.request.is_some()
+            || self.source_job.is_some()
+            || self.pane_cmdlines_request.is_some()
+            || self.live_panes_request.is_some()
+            || !self.pane_preview_inflight.is_empty()
+            || self
+                .worktree_listing
+                .as_ref()
+                .is_some_and(|l| l.loading || l.updates.is_some())
+    }
+
     /// True if the active match algorithm is Regex.
     /// A background `*`-view pane snapshot is still running (the
     /// status bar shows a spinner).
@@ -3414,7 +3448,7 @@ impl App {
     /// tick, same as `process_pane_cmdlines` — unconditional, not gated
     /// on being in `*` mode, so a host that goes down while the user is
     /// elsewhere is still reflected the moment they come back.
-    fn process_host_reachability(&mut self) {
+    fn process_host_reachability(&mut self) -> bool {
         let current_names: Vec<String> = self.host_defs.iter().map(|h| h.name.clone()).collect();
         let stale = match &self.host_reachability_request {
             None => !current_names.is_empty(),
@@ -3424,12 +3458,13 @@ impl App {
             self.spawn_host_reachability_monitor();
         }
         let Some(request) = self.host_reachability_request.as_ref() else {
-            return;
+            return false;
         };
+        let mut changed = false;
         loop {
             match request.receiver.try_recv() {
                 Ok((name, reachable)) => {
-                    self.host_reachable.insert(name, reachable);
+                    changed |= self.host_reachable.insert(name, reachable) != Some(reachable);
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -3441,6 +3476,7 @@ impl App {
                 }
             }
         }
+        changed
     }
 
     /// Patch a single `(pane_id, cmdline)`
@@ -4093,6 +4129,13 @@ impl App {
         if self.query.is_empty() {
             return;
         }
+        // Pasted text: one search for the whole batch. Not in the
+        // panes view, where a typed character can be a shortcut that
+        // acts on the rows as filtered so far.
+        if self.more_input_queued && !self.is_panes_query() {
+            self.search_deferred = true;
+            return;
+        }
         // Synchronous modes
         // (SESS, DIR, GLOBAL,
         // STATS, panes,
@@ -4117,6 +4160,13 @@ impl App {
         // gives the user
         // instant feedback.
         self.refresh();
+    }
+
+    /// Run the search `trigger_text_change_search` put off, if any.
+    fn run_deferred_search(&mut self) {
+        if std::mem::take(&mut self.search_deferred) {
+            self.refresh();
+        }
     }
 
     /// Refresh after a deletion in the cases where the
@@ -5720,6 +5770,8 @@ impl App {
             collapsed_pane_groups: std::collections::HashSet::new(),
             pane_cmdlines_request: None,
             live_panes_request: None,
+            more_input_queued: false,
+            search_deferred: false,
             pane_snapshot: None,
             cached_pane_cmdlines: std::collections::HashMap::new(),
             panes_visible: (0, usize::MAX),
@@ -13369,33 +13421,114 @@ pub fn run_tui_to_stdout(
     Ok(selection)
 }
 
+/// Text lines a full-screen bordered overlay shows on a terminal of
+/// `height` rows.
+fn overlay_page_size(height: u16) -> usize {
+    height.saturating_sub(2).max(1) as usize
+}
+
+/// Timeout for asking whether more input is already waiting. Not zero:
+/// crossterm's `use-dev-tty` reader then answers "no" without looking.
+const QUEUED_INPUT_POLL: Duration = Duration::from_micros(100);
+
+/// Decides when `run_loop` repaints. The loop itself runs every 100 ms
+/// (and after every key) because it also drives debounces and collects
+/// background results, but most passes have nothing new to show.
+struct FramePacer {
+    /// Something happened since the last frame.
+    changed: bool,
+    last_input: std::time::Instant,
+    /// `None` until the first frame.
+    last_frame: Option<std::time::Instant>,
+}
+
+impl FramePacer {
+    /// While keys are queued (a paste, a held key), paint at most this
+    /// often instead of once per key.
+    const QUEUED_INPUT_INTERVAL: Duration = Duration::from_millis(50);
+    /// Keep painting every pass for this long after the last input. It
+    /// covers the search debounces (at most `LLM_DEBOUNCE`), which
+    /// change state without any background request to notice.
+    const ACTIVE_PERIOD: Duration = Duration::from_secs(2);
+    /// Repaint interval when nothing is known to have changed: relative
+    /// times move on, and previewed files change on disk.
+    const IDLE_INTERVAL: Duration = Duration::from_secs(1);
+
+    fn new(now: std::time::Instant) -> Self {
+        Self { changed: true, last_input: now, last_frame: None }
+    }
+
+    fn input(&mut self, now: std::time::Instant) {
+        self.changed = true;
+        self.last_input = now;
+    }
+
+    fn drawn(&mut self, now: std::time::Instant) {
+        self.changed = false;
+        self.last_frame = Some(now);
+    }
+
+    fn should_draw(&self, now: std::time::Instant, input_waiting: bool, background: bool) -> bool {
+        let Some(last_frame) = self.last_frame else {
+            return true;
+        };
+        let since_frame = now.saturating_duration_since(last_frame);
+        if input_waiting {
+            return since_frame >= Self::QUEUED_INPUT_INTERVAL;
+        }
+        self.changed
+            || background
+            || now.saturating_duration_since(self.last_input) < Self::ACTIVE_PERIOD
+            || since_frame >= Self::IDLE_INTERVAL
+    }
+}
+
 fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<std::io::BufWriter<std::io::Stderr>>>,
     app: &mut App,
 ) -> Result<()> {
-    let page_size = terminal
-        .size()
-        .map(|s| s.height.max(3) as usize)
-        .unwrap_or(20);
+    let mut pacer = FramePacer::new(std::time::Instant::now());
     loop {
+        let input_waiting = match crossterm::event::poll(QUEUED_INPUT_POLL) {
+            Ok(waiting) => waiting,
+            Err(e) => {
+                app.set_status_message(format!("input poll error: {e}"));
+                pacer.changed = true;
+                false
+            }
+        };
+        // Taken before the results below are applied: work that is
+        // pending now may finish in this pass and change the screen.
+        let background = app.background_work_pending();
+        let draw = pacer.should_draw(std::time::Instant::now(), input_waiting, background);
+        if draw || !input_waiting {
+            app.run_deferred_search();
+        }
         // Tags mode loads source context lazily. Make sure
         // the row under the cursor has its preview before
         // each draw so the details/output pane never stays
         // empty just because selection changed through a
         // path we didn't instrument explicitly.
+        // Done for skipped frames too: the next key may act on it.
         let context_start = std::time::Instant::now();
-        crate::tui::mode::ensure_selected_context(app);
+        if !app.search_deferred {
+            crate::tui::mode::ensure_selected_context(app);
+        }
         let context_elapsed = context_start.elapsed();
         let draw_start = std::time::Instant::now();
-        // Synchronized update (DEC mode 2026): terminals that support
-        // it hold the screen until the end marker, so a frame is shown
-        // whole rather than torn mid-paint. Others ignore the markers.
-        let _ = crossterm::queue!(terminal.backend_mut(), crossterm::terminal::BeginSynchronizedUpdate);
-        let drawn = terminal.draw(|f| render::ui(f, app)).map(|_| ());
-        let _ = crossterm::execute!(terminal.backend_mut(), crossterm::terminal::EndSynchronizedUpdate);
-        if let Err(e) = drawn {
-            return Err(anyhow::anyhow!("terminal draw failed: {}", e));
+        if draw {
+            // Synchronized update (DEC mode 2026): terminals that support
+            // it hold the screen until the end marker, so a frame is shown
+            // whole rather than torn mid-paint. Others ignore the markers.
+            let _ = crossterm::queue!(terminal.backend_mut(), crossterm::terminal::BeginSynchronizedUpdate);
+            let drawn = terminal.draw(|f| render::ui(f, app)).map(|_| ());
+            let _ = crossterm::execute!(terminal.backend_mut(), crossterm::terminal::EndSynchronizedUpdate);
+            if let Err(e) = drawn {
+                return Err(anyhow::anyhow!("terminal draw failed: {}", e));
+            }
+            pacer.drawn(std::time::Instant::now());
         }
+        pacer.changed |= background;
         let draw_elapsed = draw_start.elapsed();
         if context_elapsed.as_millis() >= PERF_LOG_THRESHOLD_MS
             || draw_elapsed.as_millis() >= PERF_LOG_THRESHOLD_MS
@@ -13643,7 +13776,7 @@ fn run_loop(
         // while the user isn't looking at `*`
         // mode, so the indicator is already
         // up to date the moment they switch to it.
-        app.process_host_reachability();
+        pacer.changed |= app.process_host_reachability();
 
         // Drive the various debounce timers (LLM / JIRA / files / ag
         // auto-calls) on the no-input path.
@@ -13712,9 +13845,12 @@ fn run_loop(
             Ok(true) => {}
             Err(e) => {
                 app.set_status_message(format!("input poll error: {e}"));
+                pacer.changed = true;
                 continue;
             }
         }
+        // Whatever it is, it may change the screen (a resize does too).
+        pacer.input(std::time::Instant::now());
         let event = match event::read() {
             Ok(ev) => ev,
             Err(e) => {
@@ -13724,6 +13860,12 @@ fn run_loop(
                 continue;
             }
         };
+        // Anything but more query text acts on the rows, so they have to
+        // match the query first.
+        let text_key = matches!(&event, Event::Key(k) if is_query_text_key(app, k));
+        if !text_key {
+            app.run_deferred_search();
+        }
         let key = match event {
             Event::Key(k) => k,
             Event::Mouse(mouse) => {
@@ -13922,6 +14064,13 @@ fn run_loop(
             continue;
         }
 
+        // Lines the full-screen overlays below show: the terminal's
+        // current height (it can be resized) minus the two borders.
+        let page_size = terminal
+            .size()
+            .map(|s| overlay_page_size(s.height))
+            .unwrap_or(20);
+
         if app.is_output_viewing() {
             handle_output_view_key(app, key, page_size);
             // If the overlay was closed AND a selection has been
@@ -13969,7 +14118,10 @@ fn run_loop(
         }
 
         let key_start = std::time::Instant::now();
+        app.more_input_queued =
+            text_key && crossterm::event::poll(QUEUED_INPUT_POLL).unwrap_or(false);
         let terminate = handle_key(app, key);
+        app.more_input_queued = false;
         let key_elapsed = key_start.elapsed();
         if key_elapsed.as_millis() >= PERF_LOG_THRESHOLD_MS {
             perf_debug_log(&format!(
@@ -14044,6 +14196,14 @@ fn handle_picker_lock_key(
         app.refresh();
     }
     Some(terminate)
+}
+
+/// Whether `key` is an ordinary character with no action bound to it,
+/// which `handle_key` adds to the query when no overlay is open.
+fn is_query_text_key(app: &App, key: &KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char(_))
+        && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        && action_for_key(&app.bindings, key, crate::tui::mode::active_mode(app)).is_none()
 }
 
 /// Returns `true` if the app should exit (selection made or cancelled).

@@ -30,6 +30,12 @@ All notable changes to this project will be documented in this file.
 - tmux output capture searches the last 16 MiB of the pane's log instead of all
   of it, and waits at most 0.2 s (was 0.5 s, longer on big logs) when the command
   isn't there.
+- The zsh dropdown and `search --prefix` find rare or missing commands through an
+  index instead of reading the whole history. The index is built once, the next
+  time the database is opened.
+- The TUI repaints only when something changed (once a second when idle, was ten
+  times). Pasted text is searched and painted in batches instead of once per
+  character.
 
 ### Added
 
@@ -47,6 +53,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Captured output, describe and question views: `End` and `Down` stopped two lines
+  before the end, `PgDn` skipped two lines, and paging kept using the old height
+  after the terminal was resized.
 - zsh: when the shell server hangs, the dropdown gives up after 1 s and stays off
   for 30 s. It used to block every key for 10 s.
 - zsh: opening a shell no longer takes a second longer when the shell server can't
