@@ -628,6 +628,11 @@ typeset -gi _smarthistory_complete_fd=0
 typeset -g _smarthistory_complete_line=""
 # The arguments to send in the background, empty if there is no need.
 typeset -ga _smarthistory_complete_todo
+# Ctrl-F: whether the arguments are being filtered, by what, and the keymap
+# to go back to. See `_smarthistory_filter_start`.
+typeset -gi _smarthistory_filtering=0
+typeset -g _smarthistory_filter=""
+typeset -g _smarthistory_filter_keymap="main"
 if [[ "$_smarthistory_dropdown_enabled" = "1" \
     && "$(_smarthistory_run config get complete.enabled 2>/dev/null)" == "on" ]]; then
     _smarthistory_complete_enabled=1
@@ -1020,6 +1025,7 @@ _smarthistory_dropdown_clear() {
     _smarthistory_walking_history=0
     _smarthistory_dropdown_active_kind=""
     _smarthistory_autosuggest_text=""
+    _smarthistory_filter_off
 }
 
 # Convert `$1` plus `region_highlight`-style "start end spec" spans
@@ -1711,7 +1717,7 @@ _smarthistory_dropdown_ghost() {
         if [[ "$_sm_ghost_full" == "$BUFFER"* ]]; then
             _sm_ghost_text=${_sm_ghost_full#$BUFFER}
         fi
-    elif [[ "$_smarthistory_autosuggest_enabled" = "1" ]] && (( $#BUFFER > 0 )) \
+    elif [[ "$_smarthistory_autosuggest_enabled" = "1" ]] && (( $#BUFFER > 0 && ! _smarthistory_filtering )) \
         && _smarthistory_autosuggest_pick "${_smarthistory_dropdown_candidates[@]}"; then
         _sm_ghost_text=$REPLY
         _smarthistory_autosuggest_text=$REPLY
@@ -1732,6 +1738,7 @@ _smarthistory_dropdown_ghost() {
 _smarthistory_dropdown_splice() {
     local -a _parts
     local _entry
+    (( _smarthistory_filtering )) && _smarthistory_filter_line
     # `dropdown.historyposition=above`: the history box goes into the
     # prompt instead; POSTDISPLAY keeps only the (ghost-text) first line.
     if (( _smarthistory_history_above )) && [[ "$_smarthistory_dropdown_active_kind" == "history" ]]; then
@@ -1839,9 +1846,170 @@ _smarthistory_complete_arrived() {
 }
 zle -N _smarthistory_complete_arrived
 
+# Filter the arguments by a part of their name or description (Ctrl-F).
+#
+# What is typed goes into `_smarthistory_filter` instead of the command
+# line. For that the filter has a keymap of its own, which also leaves the
+# usual meaning of every key alone, Ctrl-R's included. Everything that
+# closes the list ends the filter too, in `_smarthistory_dropdown_clear`.
+_smarthistory_filter_start() {
+    # Only at the end of the line, where Ctrl-F has nothing else to do.
+    if [[ $CURSOR -ne $#BUFFER && "$KEYS" == $'\C-f' ]]; then
+        zle forward-char
+        return
+    fi
+    if [[ $CURSOR -ne $#BUFFER || "$BUFFER" == [[:space:]]* ]]; then
+        _smarthistory_prompt_box_flush; zle -M "no arguments to filter"
+        return
+    fi
+    _smarthistory_dropdown_clear
+    _smarthistory_filtering=1
+    _smarthistory_filter=""
+    _smarthistory_filter_keymap=${KEYMAP:-main}
+    zle -K _smarthistory_filter
+    _smarthistory_filter_render
+    # Values that are still on their way count: they can be all there is.
+    if (( ${#_smarthistory_dropdown_candidates} == 0 && _smarthistory_complete_fd == 0 )); then
+        _smarthistory_filter_end
+        _smarthistory_prompt_box_flush; zle -M "no arguments to filter"
+    fi
+}
+_smarthistory_filter_off() {
+    (( _smarthistory_filtering )) || return 0
+    _smarthistory_filtering=0
+    _smarthistory_filter=""
+    zle && zle -K $_smarthistory_filter_keymap
+    return 0
+}
+# Back to the whole list, or to none if it was closed before.
+_smarthistory_filter_end() {
+    _smarthistory_dropdown_clear
+    _smarthistory_dropdown_render
+}
+# Fill the list with the arguments that match. Asks for all of them again:
+# the live list may have left some out, and the values that take longer
+# may have arrived.
+_smarthistory_filter_render() {
+    _smarthistory_dropdown_candidates=()
+    _smarthistory_dropdown_meta=()
+    _smarthistory_dropdown_exit=()
+    _smarthistory_dropdown_kinds=()
+    _smarthistory_dropdown_flags=()
+    _smarthistory_dropdown_labels=()
+    _smarthistory_dropdown_abouts=()
+    _smarthistory_dropdown_hl_spans=()
+    _smarthistory_complete_todo=()
+    _smarthistory_complete_fetch 1000
+    local -i i n most=1000
+    # The box can't scroll, so it gets no more rows than it shows.
+    [[ "$_smarthistory_dropdown_look" == "box" ]] && most=$(( LINES > 9 ? LINES - 7 : 2 ))
+    local needle=${(L)_smarthistory_filter} name
+    # Rows with a match in the name first, then in the description.
+    local -a named described
+    for (( i = 1; i <= ${#_smarthistory_dropdown_candidates}; i++ )); do
+        if [[ "${(L)_smarthistory_dropdown_labels[i]}" == *"$needle"* ]]; then
+            named+=($i)
+        elif [[ "${(L)_smarthistory_dropdown_abouts[i]}" == *"$needle"* ]]; then
+            described+=($i)
+        fi
+    done
+    named=(${named[@]} ${described[@]})
+    (( $#named > most )) && named=(${named[1,most]})
+    n=$#named
+    local -a rows
+    for name in candidates kinds flags labels abouts; do
+        rows=()
+        for i in $named; do rows+=("${${(P)${:-_smarthistory_dropdown_$name}}[i]}"); done
+        set -A _smarthistory_dropdown_$name "${rows[@]}"
+    done
+    _smarthistory_dropdown_visible=1
+    _smarthistory_walking_history=0
+    _smarthistory_dropdown_active_kind="search"
+    # With a filter, the first match is the likely one.
+    _smarthistory_dropdown_chosen=$(( n > 0 && $#needle > 0 ))
+    _smarthistory_dropdown_selected=0
+    _smarthistory_dropdown_top=0
+    _smarthistory_dropdown_paint
+    (( _smarthistory_complete_final )) || _smarthistory_complete_later
+}
+# Put the line with the filter below the command line: into the caller's
+# `out`, moving the spans in `_hl` that come after it.
+_smarthistory_filter_line() {
+    local ghost=${out%%$'\n'*} line="   filter: " text=$_smarthistory_filter
+    local -i at=$(( $#ghost + 1 )) from to i room=$(( COLUMNS - 26 ))
+    local -a part
+    # The end of a long filter is where the typing happens.
+    (( room < 4 )) && room=4
+    while (( ${(m)#text} > room )); do text=${text[2,-1]}; done
+    line+="$text "
+    from=$(( at + $#line - 1 ))
+    (( ${#_smarthistory_dropdown_candidates} )) || line+="  no match"
+    for (( i = 1; i <= $#_hl; i++ )); do
+        part=(${=_hl[i]})
+        (( part[1] >= $#ghost )) && _hl[i]="$(( part[1] + $#line + 1 )) $(( part[2] + $#line + 1 )) $part[3]"
+    done
+    out="$ghost"$'\n'"$line${out[$#ghost+1,-1]}"
+    to=$(( at + $#line ))
+    [[ -n "$_smarthistory_dropdown_hl_dim" ]] && _hl+=("$at $to $_smarthistory_dropdown_hl_dim")
+    (( $#text )) && _hl+=("$(( from - $#text )) $from ${_smarthistory_dropdown_hl_accent:+$_smarthistory_dropdown_hl_accent,}bold")
+    # Where the next character goes.
+    _hl+=("$from $(( from + 1 )) standout")
+}
+_smarthistory_filter_insert() {
+    local char=$KEYS
+    if [[ "$char" != [[:print:]] || $#char -ne 1 ]]; then
+        # Only the first byte is in `KEYS`: let zle read the character.
+        local buffer=$BUFFER
+        local -i cursor=$CURSOR
+        local -a spans=("${region_highlight[@]}")
+        BUFFER=""
+        zle .self-insert
+        char=$BUFFER
+        BUFFER=$buffer
+        CURSOR=$cursor
+        region_highlight=("${spans[@]}")
+    fi
+    _smarthistory_filter+=$char
+    _smarthistory_filter_render
+}
+_smarthistory_filter_paste() {
+    local text
+    zle .bracketed-paste text
+    text=${text%%[$'\r\n']*}
+    _smarthistory_filter+=${text//[[:cntrl:]]/ }
+    _smarthistory_filter_render
+}
+_smarthistory_filter_backspace() {
+    [[ -n "$_smarthistory_filter" ]] || return 0
+    _smarthistory_filter=${_smarthistory_filter[1,-2]}
+    _smarthistory_filter_render
+}
+_smarthistory_filter_erase() {
+    _smarthistory_filter=""
+    _smarthistory_filter_render
+}
+_smarthistory_filter_next() {
+    (( ${#_smarthistory_dropdown_candidates} )) && _smarthistory_dropdown_navigate_next
+}
+_smarthistory_filter_prev() {
+    (( ${#_smarthistory_dropdown_candidates} )) && _smarthistory_dropdown_navigate_prev
+}
+# Only insert the row, also with Enter: it was found by its description,
+# so there should be a chance to look at the line before it runs.
+_smarthistory_filter_accept() {
+    (( ${#_smarthistory_dropdown_candidates} )) || return 0
+    _smarthistory_dropdown_commit end || _smarthistory_filter_end
+}
+# The TUI search, as outside the filter.
+_smarthistory_filter_select() {
+    _smarthistory_filter_end
+    zle _smarthistory_select
+}
+
 # Whether the selected row must only be inserted, not run: it needs a
-# value, or it is dangerous.
+# value, it is dangerous, or it comes from the filter.
 _smarthistory_dropdown_holds() {
+    (( _smarthistory_filtering )) && return 0
     [[ -n "${_smarthistory_dropdown_kinds[$1]:-}" && "${_smarthistory_dropdown_flags[$1]}" == [+!] ]]
 }
 
@@ -1869,10 +2037,23 @@ _smarthistory_list_paint() {
     # Lines for the space around a `plain` list, if there is enough left.
     local -i air=$(( card ? 0 : 1 + _smarthistory_dropdown_hints ))
     (( air )) && [[ -n "$_smarthistory_dropdown_hl_panel" ]] && (( air++ ))
+    (( chrome += _smarthistory_filtering ))
     if (( LINES - 4 - chrome - air >= (n < 3 ? n : 3) )); then
         (( chrome += air ))
     else
         air=0
+    fi
+    if (( n == 0 && _smarthistory_filtering )); then
+        local out="" esc="Esc"
+        local -a _hl
+        if (( _smarthistory_dropdown_hints )); then
+            [[ "$_smarthistory_boxchars" == "unicode" ]] && esc="esc"
+            out=$'\n'"    "
+            _smarthistory_list_hints $(( COLUMNS - 6 )) "Ctrl-U" clear "$esc" back "Ctrl-R" search
+            [[ -n "$_smarthistory_dropdown_hl_dim" ]] && _hl=("1 $#out $_smarthistory_dropdown_hl_dim" "${_hl[@]}")
+        fi
+        _smarthistory_dropdown_splice
+        return
     fi
     if (( n == 0 )); then
         POSTDISPLAY=""
@@ -1959,7 +2140,15 @@ _smarthistory_list_paint() {
         else
             hints=("$keys_move" select)
         fi
-        [[ "$_smarthistory_dropdown_enabled" = "1" ]] && hints+=("$key_esc" close)
+        if (( _smarthistory_filtering )); then
+            [[ -n "$_smarthistory_filter" ]] && hints+=("Ctrl-U" clear)
+            hints+=("$key_esc" back "Ctrl-R" search)
+        elif [[ "$_smarthistory_dropdown_enabled" = "1" ]]; then
+            hints+=("$key_esc" close)
+            # Early on, as a narrow window leaves out the last ones.
+            [[ "$_smarthistory_dropdown_active_kind" == "search" && -n "${_smarthistory_dropdown_kinds[-1]:-}" ]] \
+                && hints[3,2]=("Ctrl-F" filter)
+        fi
     fi
 
     if (( card )); then
@@ -2015,6 +2204,7 @@ _smarthistory_list_paint() {
             raw=${_smarthistory_dropdown_labels[idx]}
             about=${_smarthistory_dropdown_abouts[idx]}
             needle=${(L)_smarthistory_dropdown_typed}
+            (( _smarthistory_filtering )) && needle=${(L)_smarthistory_filter}
             REPLY=$raw
         else
             _smarthistory_unescape "$raw"
@@ -2102,6 +2292,10 @@ _smarthistory_list_paint() {
         fi
         [[ -n "$about" && -n "$dim" ]] && (( idx - 1 != sel )) \
             && _hl+=("$hit $(( hit + $#about )) $dim$on")
+        if (( _smarthistory_filtering )) && [[ -n "$needle" && "${(L)about}" == *"$needle"* ]]; then
+            word=${${(L)about}%%"$needle"*}
+            _hl+=("$(( hit + $#word )) $(( hit + $#word + $#needle )) ${accent:+$accent$on,}bold")
+        fi
         [[ -n "$kind" && "${_smarthistory_dropdown_flags[idx]}" == "!" && -n "$_smarthistory_dropdown_hl_error" ]] \
             && _hl+=("$start $((start + shown)) $_smarthistory_dropdown_hl_error$on")
         (( icons )) && [[ -n "$icon_spec" ]] && _hl+=("$((at + $#indent + 1)) $((at + $#indent + 2)) $icon_spec$on")
@@ -2399,6 +2593,13 @@ _smarthistory_dropdown_paint() {
         rows+=("$row")
         i=$((i+1))
     done
+    if (( ${#rows} == 0 && _smarthistory_filtering )); then
+        local out=""
+        local -a _hl
+        _smarthistory_dropdown_splice
+        [[ "$_sm_dropdown_xtrace_was" == "on" ]] && setopt XTRACE
+        return
+    fi
     if (( ${#rows} == 0 )); then
         POSTDISPLAY=""
         _smarthistory_prompt_box_hide
@@ -2837,6 +3038,11 @@ _smarthistory_dropdown_render() {
     local _sm_dropdown_xtrace_was=$options[xtrace]
     setopt NO_XTRACE
     [[ "$_smarthistory_dropdown_enabled" = "1" ]] || return
+    if (( _smarthistory_filtering )); then
+        _smarthistory_filter_render
+        [[ "$_sm_dropdown_xtrace_was" == "on" ]] && setopt XTRACE
+        return
+    fi
     # Suppressed by an explicit Esc/Ctrl-K dismissal earlier in this
     # same command line — stay closed until `_smarthistory_precmd`
     # resets the flag for the next prompt. See
@@ -4452,6 +4658,31 @@ bindkey '^G' _smarthistory_cycle_mode
 # is off, it just has nothing to visibly re-render in that case.
 # (Ctrl-t is the fzf-style file picker, `_smarthistory_file_picker`.)
 bindkey '^[t' _smarthistory_cycle_matchmode
+# Ctrl-f: filter the arguments in the dropdown by name or description (see
+# `_smarthistory_filter_start`), and the keys while doing so.
+if (( _smarthistory_complete_enabled )); then
+    for _smarthistory_filter_w in start end insert paste backspace erase next prev accept select; do
+        zle -N _smarthistory_filter_$_smarthistory_filter_w
+    done
+    unset _smarthistory_filter_w
+    # Not with Alt: terminals on macOS don't send it unless told to.
+    bindkey '^F' _smarthistory_filter_start
+    bindkey -N _smarthistory_filter
+    bindkey -M _smarthistory_filter -R ' '-'~' _smarthistory_filter_insert
+    bindkey -M _smarthistory_filter -R '\M-^@'-'\M-^?' _smarthistory_filter_insert
+    bindkey -M _smarthistory_filter \
+        '^[[200~' _smarthistory_filter_paste \
+        '^?' _smarthistory_filter_backspace '^H' _smarthistory_filter_backspace \
+        '^U' _smarthistory_filter_erase '^W' _smarthistory_filter_erase \
+        '^N' _smarthistory_filter_next '^P' _smarthistory_filter_prev \
+        '^[[B' _smarthistory_filter_next '^[[A' _smarthistory_filter_prev \
+        '^[OB' _smarthistory_filter_next '^[OA' _smarthistory_filter_prev \
+        '^I' _smarthistory_filter_accept '^M' _smarthistory_filter_accept \
+        '^J' _smarthistory_filter_accept \
+        '^[' _smarthistory_filter_end '^F' _smarthistory_filter_end \
+        '^G' _smarthistory_filter_end \
+        '^R' _smarthistory_filter_select '^C' _smarthistory_reset_and_abort_line
+fi
 # Ctrl-S: insert the most probable next command (see the
 # _smarthistory_next_history widget above). On most terminals
 # Ctrl-S is the XOFF flow-control character; `stty -ixon` makes

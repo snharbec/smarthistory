@@ -119,11 +119,14 @@ pub(super) fn list(app: &App, room: usize) -> Vec<Line<'static>> {
     let band = Style::new().fg(palette.get("fg")).bg(palette.get("selection"));
     let [tl, tr, bl, br, rule, side] =
         if unicode { ["╭", "╮", "╰", "╯", "─", "│"] } else { ["+", "+", "+", "+", "-", "|"] };
-    let keys: Vec<(&str, &str)> = match (hints, unicode) {
+    let mut keys: Vec<(&str, &str)> = match (hints, unicode) {
         (false, _) => Vec::new(),
         (_, true) => vec![("↑↓", "move"), ("⇥", "insert"), ("esc", "close")],
         (_, false) => vec![("Up/Down", "move"), ("Tab", "insert"), ("Esc", "close")],
     };
+    if hints && rows.last().is_some_and(|row| !row.kind.is_empty()) {
+        keys.insert(1, ("Ctrl-F", "filter"));
+    }
     // What Enter does is on the selected row. The first one never needs more.
     let marker = match (hints, unicode) {
         (false, _) => "",
