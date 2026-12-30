@@ -949,17 +949,6 @@ enum Commands {
         #[arg(long)]
         once: bool,
     },
-    /// Serve the time-tracking dashboard: a JSON API plus an embedded
-    /// web UI over the same data `project report` prints as text (see
-    /// `docs/server.md`). Runs in the foreground; manage it with a
-    /// launchd/systemd unit or `&`, same convention `daemon` uses.
-    ///
-    /// **No authentication.** Binds to `127.0.0.1` (loopback only) by
-    /// default — `--host`/`serve.host` widens the bind for LAN access,
-    /// but that's an explicit opt-in with a printed warning, never the
-    /// default, since anyone who can reach the port can read every
-    /// tracked project's directories, commands, notes, and visited
-    /// URLs for any day.
     /// Run the persistent shell server the zsh integration uses to
     /// avoid exec'ing this binary on every keystroke / prompt.
     ///
@@ -974,6 +963,17 @@ enum Commands {
         #[arg(long)]
         status: bool,
     },
+    /// Serve the time-tracking dashboard: a JSON API plus an embedded
+    /// web UI over the same data `project report` prints as text (see
+    /// `docs/server.md`). Runs in the foreground; manage it with a
+    /// launchd/systemd unit or `&`, same convention `daemon` uses.
+    ///
+    /// **No authentication.** Binds to `127.0.0.1` (loopback only) by
+    /// default — `--host`/`serve.host` widens the bind for LAN access,
+    /// but that's an explicit opt-in with a printed warning, never the
+    /// default, since anyone who can reach the port can read every
+    /// tracked project's directories, commands, notes, and visited
+    /// URLs for any day.
     Serve {
         /// Port to listen on. Defaults to `serve.port`, or `4590` if
         /// that's not set either.
@@ -1059,8 +1059,8 @@ enum ConfigAction {
     /// Used by the zsh precmd hook to discover the tmux pane output
     /// directory.
     Get {
-        /// One of: `tmuxpaneoutputdir`, `ignorecapture`, `capturelines`,
-        /// `palette`.
+        /// One of: `tmuxpaneoutputdir`, `ignorecapture`, `history.ignore`,
+        /// `capturelines`, `palette`.
         key: String,
     },
     /// Validate the config file, printing a human-readable report.
@@ -1940,6 +1940,9 @@ fn print_config_list<W: std::fmt::Write>(f: &mut W, cfg: &Config) {
             .collect::<Vec<_>>()
             .join(" ")
     );
+    for pattern in &cfg.history_ignore {
+        let _ = writeln!(f, "  history.ignore = {pattern}");
+    }
     let mut view_cmds: Vec<&String> = cfg.file_view_commands.iter().collect();
     view_cmds.sort();
     let _ = writeln!(
@@ -2413,6 +2416,9 @@ pub struct Config {
     /// entry). See `first_non_flag_argument` for how the "file"
     /// argument itself is picked out from the rest of the command.
     file_view_commands: std::collections::HashSet<String>,
+    /// `history.ignore`: commands that match one of these are never
+    /// recorded. In lower case. See [`Config::ignores`].
+    history_ignore: Vec<String>,
     /// Default number of captured lines, or `None` for unlimited.
     default_capture_lines: Option<usize>,
     /// Per-command override for captured lines.
@@ -3095,6 +3101,7 @@ impl Config {
             tmux_pane_output_dir: dir,
             ignore_capture: ignore,
             file_view_commands,
+            history_ignore: Vec::new(),
             default_capture_lines: Some(DEFAULT_CAPTURE_LINES),
             capture_lines_per_command: std::collections::HashMap::new(),
             duplicate_filter: true,
@@ -3364,6 +3371,16 @@ impl Config {
                 "fileviewcommands" => {
                     self.file_view_commands =
                         value.split_whitespace().map(|s| s.to_string()).collect();
+                }
+                "history.ignore" => {
+                    if value.chars().all(|c| c == '*') {
+                        // Also what is left of `*#text`, as `#` starts a comment.
+                        if !value.is_empty() {
+                            eprintln!("warning: history.ignore={value} would ignore every command, so it isn't used");
+                        }
+                    } else {
+                        self.history_ignore.push(value.to_lowercase());
+                    }
                 }
                 "capturelines" => {
                     if let Some(parsed) = parse_capture_lines(value) {
@@ -4353,6 +4370,16 @@ impl Config {
     /// True if the given command is in the ignore-capture list.
     fn ignore_capture(&self, command: &str) -> bool {
         self.ignore_capture.contains(first_token(command))
+    }
+
+    /// Whether `command` must not be recorded (`history.ignore`). A
+    /// pattern has to match all of it, in upper or lower case.
+    pub(crate) fn ignores(&self, command: &str) -> bool {
+        if self.history_ignore.is_empty() {
+            return false;
+        }
+        let command = command.trim().to_lowercase();
+        self.history_ignore.iter().any(|pattern| crate::util::glob_match(pattern, &command))
     }
 
     /// True when `command`'s program name is in `fileviewcommands`
@@ -7132,6 +7159,17 @@ struct ImportStats {
     sources: usize,
 }
 
+impl HistoryExport {
+    /// Take out what `history.ignore` keeps from being recorded here.
+    /// Returns the number of history entries.
+    fn drop_ignored(&mut self, cfg: &Config) -> usize {
+        let before = self.history.len();
+        self.history.retain(|row| row.mode != "command" || !cfg.ignores(&row.command));
+        self.comments.retain(|row| !cfg.ignores(&row.command));
+        before - self.history.len()
+    }
+}
+
 /// Merge `export` into the database in one transaction. With
 /// `keep_comments`, a comment already here is never replaced (see
 /// [`import_comments`]).
@@ -9680,6 +9718,11 @@ fn run_command(args: Args) -> anyhow::Result<()> {
             exit_code,
             comment,
         } => {
+            let project_cfg = Config::load();
+            // As with a leading space, nothing at all is kept.
+            if project_cfg.ignores(&command) {
+                return Ok(());
+            }
             let pwd = crate::util::current_directory_for_storage();
             let session_id =
                 env::var("SMART_HISTORY_SESSION").unwrap_or_else(|_| "default".to_string());
@@ -9690,15 +9733,11 @@ fn run_command(args: Args) -> anyhow::Result<()> {
             // — a directory change or idle gap must close the prior
             // session using ITS last real activity, not a timestamp
             // that already reflects the command about to be
-            // inserted. `Config::load()` here is the same cheap
-            // single-file read/parse every other hot-path CLI
-            // command already pays (e.g. the dropdown widget's
-            // `smarthistory search` call on every keystroke).
+            // inserted.
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            let project_cfg = Config::load();
             track_project_for_pwd(&conn, &project_cfg, &pwd)?;
 
             // File tracking: a `less`/`bat`/`tail`/`head`-style
@@ -10198,9 +10237,13 @@ fn run_command(args: Args) -> anyhow::Result<()> {
             // import doesn't trip the unique index on
             // (command, directory, session_id) for entries that are
             // already present.
+            let cfg = Config::load();
             let mut count = 0;
             for entry in history_iter {
                 let (command, cwd, session, exit, timestamp) = entry?;
+                if cfg.ignores(&command) {
+                    continue;
+                }
                 let ts_seconds = timestamp / 1_000_000_000;
                 conn.execute(
                     "INSERT OR IGNORE INTO history (command, directory, session_id, exit_code, timestamp) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -10419,6 +10462,9 @@ fn run_command(args: Args) -> anyhow::Result<()> {
             if !output.is_empty() && !output.ends_with('\n') {
                 println!();
             }
+            if cfg.ignores(&command_str) {
+                return Ok(());
+            }
 
             let pwd = crate::util::current_directory_for_storage();
             let session_id =
@@ -10438,6 +10484,9 @@ fn run_command(args: Args) -> anyhow::Result<()> {
                 return Ok(());
             }
             let cfg = Config::load();
+            if cfg.ignores(&command) {
+                return Ok(());
+            }
             // For commands in the ignore-capture list, skip output
             // extraction entirely. The history entry is still recorded.
             let output = if cfg.ignore_capture(&command) {
@@ -10453,6 +10502,10 @@ fn run_command(args: Args) -> anyhow::Result<()> {
             record_with_output(&conn, &command, &pwd, &session_id, exit_code, &output)?;
         }
         Commands::CaptureHerdr { command, exit_code } => {
+            let cfg = Config::load();
+            if cfg.ignores(&command) {
+                return Ok(());
+            }
             // Read the herdr pane scrollback via
             // `herdr pane read <pane_id> --source recent-unwrapped
             // --lines <N>` and extract the command
@@ -10468,12 +10521,10 @@ fn run_command(args: Args) -> anyhow::Result<()> {
                 let pwd = crate::util::current_directory_for_storage();
                 let session_id =
                     env::var("SMART_HISTORY_SESSION").unwrap_or_else(|_| "default".to_string());
-                let cfg = Config::load();
                 track_project_for_pwd(&conn, &cfg, &pwd)?;
                 upsert_history_row(&conn, &command, &pwd, &session_id, exit_code)?;
                 return Ok(());
             }
-            let cfg = Config::load();
             let output = if cfg.ignore_capture(&command) {
                 String::new()
             } else {
@@ -10837,6 +10888,11 @@ fn run_command(args: Args) -> anyhow::Result<()> {
                 let cfg = Config::load();
                 match key.as_str() {
                     "tmuxpaneoutputdir" => println!("{}", cfg.tmux_pane_output_dir.display()),
+                    "history.ignore" => {
+                        for pattern in &cfg.history_ignore {
+                            println!("{pattern}");
+                        }
+                    }
                     "ignorecapture" => {
                         let mut cmds: Vec<&String> = cfg.ignore_capture.iter().collect();
                         cmds.sort();
@@ -11060,7 +11116,8 @@ fn run_command(args: Args) -> anyhow::Result<()> {
             } else {
                 std::fs::read_to_string(&filename)?
             };
-            let export: HistoryExport = serde_json::from_str(&json)?;
+            let mut export: HistoryExport = serde_json::from_str(&json)?;
+            let ignored = export.drop_ignored(&Config::load());
             let stats = apply_import(
                 &conn,
                 &export,
@@ -11078,6 +11135,9 @@ fn run_command(args: Args) -> anyhow::Result<()> {
                 stats.sources,
                 filename.display()
             );
+            if ignored > 0 {
+                eprintln!("Left out {ignored} history entries because of history.ignore");
+            }
         }
         Commands::Sync {
             host,

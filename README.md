@@ -662,6 +662,7 @@ starting with `#` are comments; blank lines are ignored.
 | `multiplexer=tmux\|herdr`        | Which multiplexer backend to use for `#` and `*` modes.      | `tmux`                                         |
 | `panes.layout=bottom\|right`     | Dock the detail panes below the list or in a right column (Details over Output Preview). | `bottom`                                       |
 | `tmuxpaneoutputdir=~/path`       | Directory containing per-pane tmux logs.                     | `~/.cache/tmux-history`                        |
+| `history.ignore=<pattern>`       | Commands that are never recorded, e.g. `*token=*`. Repeatable. | (none)                                       |
 | `ignorecapture=cmd1 cmd2 ...`    | Commands whose output is never captured.                     | `vi nvim vim top htop emacs more less lazygit` |
 | `capturelines=N` or `=ALL`       | Default number of captured output lines.                     | `20`                                           |
 | `capturelines.<cmd>=N` or `=ALL` | Per-command override.                                        | inherits `capturelines`                        |

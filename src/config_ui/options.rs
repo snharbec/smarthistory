@@ -586,6 +586,13 @@ pub(crate) fn pages() -> Vec<Page> {
                     word: Some("ALL"),
                 }),
                 group("Per command", "Commands with their own number of lines", &CAPTURE),
+                setting(
+                    "history.ignore",
+                    "Not recorded",
+                    "Commands to leave out of the history, such as *password=*",
+                    "",
+                    Kind::Lines,
+                ),
                 text("ignorecapture", "Never", "Commands whose output isn't kept", &crate::DEFAULT_NO_CAPTURE.join(" ")),
                 text(
                     "fileviewcommands",

@@ -384,32 +384,14 @@ impl FileIgnoreSet {
             .file_name()
             .map(|n| n.to_string_lossy())
             .unwrap_or_default();
-        self.patterns.iter().any(|p| glob_match(p, &name))
+        self.patterns.iter().any(|p| crate::util::glob_match(p, &name))
     }
-}
-
-/// Simple glob matcher supporting `*` and `?`, used for
-/// `daemon.ignore-files`. Kept dependency-free (no `glob` crate) for
-/// the handful of patterns a user is likely to write (`*.tmp`,
-/// `*.swp`, `*.log`).
-fn glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    fn rec(p: &[char], t: &[char]) -> bool {
-        match (p.first(), t.first()) {
-            (None, None) => true,
-            (Some('*'), _) => rec(&p[1..], t) || (!t.is_empty() && rec(p, &t[1..])),
-            (Some('?'), Some(_)) => rec(&p[1..], &t[1..]),
-            (Some(c), Some(tc)) if c == tc => rec(&p[1..], &t[1..]),
-            _ => false,
-        }
-    }
-    rec(&p, &t)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::glob_match;
 
     #[test]
     fn once_drain_window_is_at_least_the_debounce_duration() {
@@ -560,5 +542,15 @@ mod tests {
         assert!(glob_match("a*b", "aXb"));
         assert!(glob_match("a*b", "aXYb"));
         assert!(!glob_match("a*b", "ac"));
+        assert!(glob_match("*ab*cd", "aab cc cd"));
+        assert!(glob_match("*é?", "caféx"));
+        assert!(glob_match("**", "") && !glob_match("", "a"));
+    }
+
+    #[test]
+    fn glob_match_is_fast_with_many_stars() {
+        let started = std::time::Instant::now();
+        assert!(!glob_match("*a*a*a*a*a*a*b", &"a".repeat(20_000)));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

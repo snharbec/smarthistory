@@ -72,6 +72,7 @@ The [`JIRA_*` variables](#jira---mode) can only be set in the environment.
 ## Table of contents
 
 - [Capture & output](#capture--output)
+  - [`history.ignore`](#historyignore)
   - [`tmuxpaneoutputdir`](#tmuxpaneoutputdir)
   - [`ignorecapture`](#ignorecapture)
   - [`fileviewcommands`](#fileviewcommands)
@@ -171,6 +172,41 @@ tmuxpaneoutputdir=~/.cache/tmux-history
 # Point to a fast SSD if you have one — log writes happen on every prompt:
 tmuxpaneoutputdir=/Volumes/Fast/tmux-history
 ```
+
+### `history.ignore`
+
+|                  |                                       |
+| ---------------- | ------------------------------------- |
+| **Type**         | Pattern; one per line, any number     |
+| **Default**      | (none)                                |
+| **Env override** | —                                     |
+
+Commands that match one of the patterns are not recorded at all: no history entry,
+no output, no comment. It is the same as typing a space in front of them.
+
+```ini
+# Anything with a password or token in it:
+history.ignore=*password=*
+history.ignore=*token=*
+history.ignore=*Authorization:*
+# Everything done with a tool, and one exact command:
+history.ignore=pass *
+history.ignore=ls
+```
+
+- A pattern has to match the whole command line, so `ls` doesn't leave out `ls -l`.
+  `*` stands for any text and `?` for one character.
+- Upper and lower case are the same: `*token=*` also matches `API_TOKEN=...`.
+- `#` starts a comment in the config file, so a pattern can't contain it. A pattern
+  of only `*` isn't used.
+- It counts for zsh and bash, for `smarthistory capture`, and for what `import`,
+  `import-atuin` and `sync` bring in from elsewhere. It applies from the next
+  command on, also in open shells.
+- **What is already recorded stays.** Remove it with `smarthistory clean 'TOKEN='`,
+  on every machine you sync with.
+- It only concerns smarthistory's own database. The shell keeps its own history file
+  (see `HISTORY_IGNORE` in zsh and `HISTIGNORE` in bash), and tmux pane logs contain
+  everything on the screen.
 
 ### `ignorecapture`
 
@@ -2176,6 +2212,7 @@ exist?" reference; the sections above are the long-form per-key docs.
 | Key                             | Type                              | Default                                                          | Section                                                                   |
 | ------------------------------- | --------------------------------- | ---------------------------------------------------------------- | ------------------------------------------------------------------------- |
 | `tmuxpaneoutputdir`             | path                              | `~/.cache/tmux-history`                                          | [Capture & output](#capture--output)                                      |
+| `history.ignore`                | pattern, repeatable               | —                                                                | [Capture & output](#capture--output)                                      |
 | `ignorecapture`                 | list                              | `cd ls pwd exit clear history fc jobs bg fg wait disown suspend` | [Capture & output](#capture--output)                                      |
 | `fileviewcommands`              | list                              | `less more bat tail head`                                        | [Capture & output](#capture--output)                                      |
 | `capturelines`                  | `ALL` \| int                      | `20`                                                             | [Capture & output](#capture--output)                                      |
