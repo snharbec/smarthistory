@@ -269,7 +269,7 @@ fn marker_says_what_enter_does() {
     assert!(d.lines[2].ends_with(" ↵ insert  │"), "needs a value: {}", d.lines[2]);
     assert!(d.lines[2].contains("checkout, co   Switch branches  "), "{}", d.lines[2]);
     let usual = d.spans.iter().find(|(t, _)| t == " ↵ insert ").unwrap().1.clone();
-    assert!(d.lines.last().unwrap().starts_with("╰─ ↑↓ move   esc close ─"), "{:?}", d.lines.last());
+    assert!(d.lines.last().unwrap().starts_with("╰─ ↑↓ move   esc close   Alt-R filter ─"), "{:?}", d.lines.last());
 
     let d = draw("marker-danger", "card", 70, 2, &ROWS[..1]).unwrap();
     assert!(d.lines[3].contains("…") && d.lines[3].ends_with(" ↵ insert  │"), "{}", d.lines[3]);
@@ -381,5 +381,81 @@ fn ctrl_n_and_ctrl_p_move_in_the_tab_menu() {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
         "\"^N\" forward-char\n\"^P\" up-line-or-history"
+    );
+}
+
+/// The rows and the drawn list for a filter, with a fixed set of arguments.
+fn filtered(name: &str, look: &str, filter: &str) -> Option<String> {
+    let script = format!(
+        r#"_smarthistory_complete_fetch() {{
+            _smarthistory_dropdown_candidates=('git commit --fixup ' 'git commit --amend' 'git commit --author ')
+            _smarthistory_dropdown_kinds=(option option option) _smarthistory_dropdown_flags=(+ . +)
+            _smarthistory_dropdown_labels=(--fixup --amend --author)
+            _smarthistory_dropdown_abouts=('Fix up or amend a commit' 'Replace the last commit' 'Set who wrote it')
+        }}
+        COLUMNS=70 LINES=24 BUFFER='git commit ' LBUFFER='git commit '
+        _smarthistory_filtering=1 _smarthistory_filter='{filter}'
+        _smarthistory_filter_render
+        print -r -- "${{(j:|:)_smarthistory_dropdown_candidates}}"
+        print -r -- "$_smarthistory_dropdown_chosen"
+        print -r -- "$POSTDISPLAY""#
+    );
+    let out = zsh(name, &format!("dropdown.look={look}\n"), &script)?;
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    Some(String::from_utf8(out.stdout).unwrap())
+}
+
+#[test]
+fn filter_finds_names_first_and_then_descriptions() {
+    for look in ["box", "plain", "card"] {
+        let Some(out) = filtered(&format!("filter-{look}"), look, "AMEND") else { return };
+        let lines: Vec<_> = out.lines().collect();
+        assert_eq!(lines[0], "git commit --amend|git commit --fixup ", "{look}");
+        assert_eq!(lines[1], "1", "the first match is selected");
+        assert_eq!(lines[2], "--amend", "the ghost text: {out}");
+        assert_eq!(lines[3], "   filter: AMEND ", "{look}");
+        assert!(!out.contains("--author"), "{out}");
+    }
+}
+
+#[test]
+fn filter_without_text_or_matches() {
+    let Some(out) = filtered("filter-empty", "plain", "") else { return };
+    let lines: Vec<_> = out.lines().collect();
+    assert_eq!(lines[0].split('|').count(), 3);
+    assert_eq!(lines[1], "0");
+    // Taken literally, not as a pattern.
+    for look in ["box", "plain"] {
+        let out = filtered(&format!("filter-none-{look}"), look, "a*d").unwrap();
+        assert_eq!(out, "\n0\n\n   filter: a*d   no match\n", "{look}");
+    }
+}
+
+#[test]
+fn filter_keys_are_in_the_footer() {
+    let look = "plain\ndropdown.hints=on";
+    for (filter, keys) in [
+        ("amend", "Up/Down move   Ctrl-U clear   Esc back   Ctrl-R search"),
+        ("", "Up/Down select   Esc back   Ctrl-R search"),
+        ("zzz", "Ctrl-U clear   Esc back   Ctrl-R search"),
+    ] {
+        let Some(out) = filtered(&format!("filter-footer-{filter}"), look, filter) else { return };
+        assert!(out.lines().last().unwrap().starts_with(&format!("    {keys}")), "{filter:?}: {out}");
+    }
+}
+
+#[test]
+fn ctrl_r_still_opens_the_tui_search() {
+    let config = "complete.enabled=on\n";
+    let show = "bindkey '^R'; bindkey '^[r'; bindkey -M _smarthistory_filter '^R'";
+    let Some(out) = zsh("filter-keys", config, show) else { return };
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "\"^R\" _smarthistory_select",
+            "\"^[r\" _smarthistory_filter_start",
+            "\"^R\" _smarthistory_filter_select"
+        ]
     );
 }
