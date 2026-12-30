@@ -82,6 +82,12 @@ of falling through to zsh's native history.
   command appears as dimmed ghost text after the cursor, like
   zsh-autosuggestions; `Right` / `Ctrl-E` accept it, `Alt-F` accepts one word.
   See [docs/configuration.md](docs/configuration.md#autosuggestions).
+- **Argument completion** (zsh, `complete.enabled=on`): the live dropdown also
+  suggests subcommands, options, branches, scripts, hosts and files, with
+  descriptions, for about 900 tools. The specs come from
+  [figxit-specs](https://github.com/en3sis/figxit-specs) (MIT), and the look of
+  the list is inspired by [figxit](https://figxit.com). See
+  [docs/configuration.md](docs/configuration.md#argument-completion).
 - **LLM features** (opt-in via `ollama.url` / `ollama.model`): translate
   natural-language into a runnable command (`=`), describe a command in plain
   prose (`Ctrl+K`), and correct a broken command (`Ctrl+T`). Question mode (`?`)

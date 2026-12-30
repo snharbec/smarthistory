@@ -83,6 +83,7 @@ value" so you can confirm what the TUI actually sees.
 - [Argument completion](#argument-completion)
   - [`complete.enabled`](#completeenabled)
   - [`complete.history`](#completehistory)
+  - [`complete.live`](#completelive)
 - [Autosuggestions](#autosuggestions)
   - [`autosuggest.enabled`](#autosuggestenabled)
 - [Comment expansion](#comment-expansion)
@@ -987,8 +988,8 @@ dropdown.predict=on
 ## Argument completion
 
 zsh only. With [`dropdown.enabled=on`](#dropdownenabled), the live dropdown can
-also suggest what comes next on the line: subcommands, options and fixed values,
-each with a description.
+also suggest what comes next on the line: subcommands, options and values such as
+branches, npm scripts, make targets, hosts and files, with descriptions.
 
 ```bash
 smarthistory specs update   # once, and whenever you want newer specs
@@ -1003,13 +1004,15 @@ dropdown.look=plain
 The suggestions appear after the command and a space, below the matching commands
 from your history. Pick one with `Up` / `Down`:
 
-- `Tab` inserts it. After an option that takes a value, the list goes on with
-  the values.
-- `Enter` inserts and runs it. If a value is still needed, or the spec marks the
+- `Tab` inserts it. After a folder, or an option that takes a value, the list
+  goes on from there. With nothing picked, `Tab` is zsh's own completion.
+- `Enter` inserts and runs it. If more is needed (a value, or a file in the
+  folder), or the spec marks the
   command as dangerous (shown in red, for example `git clean`), it only inserts;
   press `Enter` again to run the line.
 
-Aliases are followed: with `alias g=git`, `g che` suggests `checkout`.
+Aliases are followed: with `alias g=git`, `g che` suggests `checkout`. So are the
+aliases of git and gh.
 
 What a tool accepts comes from
 [figxit-specs](https://github.com/en3sis/figxit-specs) (MIT, partly derived from
@@ -1041,6 +1044,26 @@ Whether the live dropdown suggests arguments.
 
 How many history rows are listed above the arguments. `0` leaves only the
 arguments. If there are none for the line, history gets the whole list.
+
+### `complete.live`
+
+| | |
+|---|---|
+| **Type** | `on` \| `off` |
+| **Default** | `on` |
+
+Some values come from running a command while you type, for example `git branch`
+after `git checkout`. The list appears without them and is completed when they
+arrive, so typing never waits. This needs the
+[shell server](shell-server.md); without it, or with `off`, no command is run and
+these values are left out. Files, scripts and make targets are read directly and
+still work.
+
+The specs say which commands. They run without a shell, for 1.5 seconds at most,
+and only the tool you are typing or one of git, kubectl, docker, conda, rustc, npm
+and tmux, never an interpreter such as `sh` or `python`. Their output is cached
+next to the shell server's socket, readable only by you, for as long as the spec
+says (usually some seconds).
 
 ## Autosuggestions
 
@@ -2112,6 +2135,7 @@ exist?" reference; the sections above are the long-form per-key docs.
 | `dropdown.boxchars`             | `ascii` \| `unicode`              | `ascii`                                                          | [Live dropdown completion](#live-dropdown-completion)                     |
 | `complete.enabled`              | `on` \| `off`                     | `off`                                                            | [Argument completion](#argument-completion)                               |
 | `complete.history`              | non-negative int                  | `3`                                                              | [Argument completion](#argument-completion)                               |
+| `complete.live`                 | `on` \| `off`                     | `on`                                                             | [Argument completion](#argument-completion)                               |
 | `dropdown.look`                 | `box` \| `plain` \| `card`        | `box`                                                            | [Live dropdown completion](#live-dropdown-completion)                     |
 | `dropdown.hints`                | `on` \| `off`                     | `off`                                                            | [Live dropdown completion](#live-dropdown-completion)                     |
 | `dropdown.icons`                | `ascii` \| `unicode` \| `nerd` \| `none` | `ascii`                                                          | [Live dropdown completion](#live-dropdown-completion)                     |

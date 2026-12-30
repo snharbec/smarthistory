@@ -615,9 +615,21 @@ typeset -g _smarthistory_history_above=0
 # at most `complete.history` history rows.
 typeset -g _smarthistory_complete_enabled=0
 typeset -gi _smarthistory_complete_history=3
+# `--live` for `smarthistory complete`: `cached` shows the values it has
+# (branches, scripts, ...) and gets the others in the background, which
+# takes the shell server; `off` runs nothing (`complete.live=off`).
+typeset -g _smarthistory_complete_live="off"
+# The background request: its connection, and the line it is for.
+typeset -gi _smarthistory_complete_fd=0
+typeset -g _smarthistory_complete_line=""
+# The arguments to send in the background, empty if there is no need.
+typeset -ga _smarthistory_complete_todo
 if [[ "$_smarthistory_dropdown_enabled" = "1" \
     && "$(_smarthistory_run config get complete.enabled 2>/dev/null)" == "on" ]]; then
     _smarthistory_complete_enabled=1
+    (( _smarthistory_server_ok )) \
+        && [[ "$(_smarthistory_run config get complete.live 2>/dev/null)" == "on" ]] \
+        && _smarthistory_complete_live="cached"
     _smarthistory_complete_history=$(_smarthistory_run config get complete.history 2>/dev/null)
 fi
 # How the list is drawn (`dropdown.look`): "box" (the original frame),
@@ -927,9 +939,10 @@ typeset -ga _smarthistory_dropdown_exit
 # only by `_smarthistory_dropdown_paint`.
 typeset -ga _smarthistory_dropdown_hl_spans
 # For rows that are suggestions of `smarthistory complete` instead of
-# history: the kind (`command`, `option`, `value`; empty for history), what
-# to show instead of the candidate, which is the whole resulting line, and
-# `!` (dangerous), `+` (needs a value) or `.`. Shorter than the candidates
+# history: the kind (`command`, `option`, `value`, `file`, `folder`; empty for
+# history), what to show instead of the candidate, which is the whole
+# resulting line, and `!` (dangerous), `+` (needs more), `/` (a folder) or
+# `.`. Shorter than the candidates
 # if there are no such rows after some index.
 typeset -ga _smarthistory_dropdown_kinds
 typeset -ga _smarthistory_dropdown_labels
@@ -989,6 +1002,7 @@ typeset -g _smarthistory_prediction_index=0
 # Clear the menu (if any) and mark it not visible. Safe to call
 # unconditionally (e.g. from precmd) even when nothing is showing.
 _smarthistory_dropdown_clear() {
+    _smarthistory_complete_cancel
     [[ -n "$POSTDISPLAY" ]] && POSTDISPLAY=""
     _smarthistory_prompt_box_hide
     # Also drop any `region_highlight` entries the box paint left
@@ -1743,10 +1757,11 @@ _smarthistory_complete_fetch() {
     local -i at=${words[(I)(;|\||\|\||\|&|&|&&|\()]}
     local name=${words[at+1]}
     [[ -n "$name" && -n "${aliases[$name]}" ]] && args+=(--alias "$name=${aliases[$name]}")
-    _smarthistory_server_nowait=1 _smarthistory_capture complete "${args[@]}"
+    _smarthistory_server_nowait=1 _smarthistory_capture complete "${args[@]}" --live "$_smarthistory_complete_live"
     [[ -n "$REPLY" ]] || return 0
     lines=("${(@f)REPLY}")
-    _smarthistory_dropdown_typed=$lines[1]
+    _smarthistory_dropdown_typed=${lines[1]%$'\t'*}
+    [[ "$lines[1]" == *$'\t1' ]] && _smarthistory_complete_todo=("${args[@]}" --live run)
     local line
     for line in "${(@)lines[2,-1]}"; do
         fields=("${(@ps:\t:)line}")
@@ -1762,10 +1777,56 @@ _smarthistory_complete_fetch() {
     done
 }
 
+# Get the values that take longer without holding up the keys: send the
+# request and let zle call the widget below when the answer is there.
+_smarthistory_complete_later() {
+    (( $#_smarthistory_complete_todo )) || return 0
+    _smarthistory_complete_cancel
+    _smarthistory_server_send complete "${_smarthistory_complete_todo[@]}" || return 0
+    _smarthistory_complete_fd=$_smarthistory_server_fd
+    _smarthistory_complete_line=$BUFFER
+    zle -F -w $_smarthistory_complete_fd _smarthistory_complete_arrived
+}
+# Stop waiting. The server still finishes, for the next time.
+_smarthistory_complete_cancel() {
+    local -i fd=_smarthistory_complete_fd
+    (( fd )) || return 0
+    _smarthistory_complete_fd=0
+    zle && zle -F $fd
+    exec {fd}>&-
+}
+_smarthistory_complete_arrived() {
+    local -i fd=_smarthistory_complete_fd
+    (( fd && fd == $1 )) || { zle -F $1; return 0 }
+    _smarthistory_complete_fd=0
+    zle -F $fd
+    _smarthistory_server_receive $fd 1
+    # The answer is in the server's cache now, so draw the list again,
+    # unless the line or the list is no longer the one it was for.
+    [[ "$BUFFER" == "$_smarthistory_complete_line" ]] || return 0
+    (( _smarthistory_walking_history )) && return 0
+    local chosen="" top=$_smarthistory_dropdown_top
+    (( _smarthistory_dropdown_visible && _smarthistory_dropdown_chosen )) \
+        && chosen=${_smarthistory_dropdown_candidates[_smarthistory_dropdown_selected+1]}
+    local _smarthistory_complete_final=1
+    _smarthistory_dropdown_render
+    # Keep the selected row selected, wherever it is now.
+    local -i at=0
+    [[ -n "$chosen" ]] && at=${_smarthistory_dropdown_candidates[(Ie)$chosen]}
+    if (( at && _smarthistory_dropdown_visible )); then
+        _smarthistory_dropdown_selected=$(( at - 1 ))
+        _smarthistory_dropdown_chosen=1
+        _smarthistory_dropdown_top=$top
+        _smarthistory_dropdown_paint
+    fi
+    zle -R
+}
+zle -N _smarthistory_complete_arrived
+
 # Whether the selected row must only be inserted, not run: it needs a
 # value, or it is dangerous.
 _smarthistory_dropdown_holds() {
-    [[ -n "${_smarthistory_dropdown_kinds[$1]:-}" && "${_smarthistory_dropdown_flags[$1]}" != "." ]]
+    [[ -n "${_smarthistory_dropdown_kinds[$1]:-}" && "${_smarthistory_dropdown_flags[$1]}" == [+!] ]]
 }
 
 # Draw the list in the `plain` or `card` look. Same state and same
@@ -2031,13 +2092,17 @@ _smarthistory_list_icon() {
         none:*|*:)     ;;
         ascii:command) REPLY=">"; return ;;
         ascii:option)  REPLY="-"; return ;;
+        ascii:folder)  REPLY="/"; return ;;
         ascii:*)       REPLY="*"; return ;;
         unicode:command) REPLY="›"; return ;;
         unicode:option)  REPLY="–"; return ;;
+        unicode:folder)  REPLY="▸"; return ;;
         unicode:*)       REPLY="•"; return ;;
-        # terminal, flag and tag
+        # terminal, flag, file, folder and tag
         nerd:command)  REPLY=$'\uf120'; return ;;
         nerd:option)   REPLY=$'\uf024'; return ;;
+        nerd:file)     REPLY=$'\uf15b'; return ;;
+        nerd:folder)   REPLY=$'\uf07b'; return ;;
         nerd:*)        REPLY=$'\uf02b'; return ;;
     esac
     case "$_smarthistory_dropdown_icons:$1" in
@@ -2861,6 +2926,7 @@ _smarthistory_dropdown_render() {
         _smarthistory_dropdown_exit+=("$_sm_dropdown_exit_field")
     done
     local -i _sm_history=${#_smarthistory_dropdown_candidates}
+    _smarthistory_complete_todo=()
     if [[ "$_sm_dropdown_kind" == "search" ]] && (( _smarthistory_complete_enabled )); then
         # The arguments go below the first few history rows, or below all
         # of them if there are no arguments.
@@ -2882,6 +2948,7 @@ _smarthistory_dropdown_render() {
     fi
     if (( ${#_smarthistory_dropdown_candidates} == 0 )); then
         _smarthistory_dropdown_clear
+        (( _smarthistory_complete_final )) || _smarthistory_complete_later
         return
     fi
     # Optional per-candidate syntax highlighting (`dropdown.highlight=on`):
@@ -2963,6 +3030,7 @@ _smarthistory_dropdown_render() {
     _smarthistory_dropdown_selected=0
     _smarthistory_dropdown_top=0
     _smarthistory_dropdown_paint
+    (( _smarthistory_complete_final )) || _smarthistory_complete_later
     [[ "$_sm_dropdown_xtrace_was" == "on" ]] && setopt XTRACE
     unset _sm_dropdown_xtrace_was
 }
@@ -3171,7 +3239,13 @@ if [[ "$_smarthistory_dropdown_enabled" = "1" ]]; then
         # (the default) or the trailing word isn't glob-like, so this
         # is a behavior-neutral third job for Tab, not a fourth
         # unconditional detour — see its own doc comment.
+        local before=$BUFFER
         _smarthistory_globcomplete_accept
+        # zsh's completion changed the line: what the list says comes next
+        # is out of date.
+        if (( _smarthistory_complete_enabled && _smarthistory_dropdown_visible )) && [[ "$BUFFER" != "$before" ]]; then
+            _smarthistory_dropdown_render
+        fi
     }
     zle -N _smarthistory_dropdown_accept
     bindkey '^I' _smarthistory_dropdown_accept
@@ -3234,8 +3308,8 @@ if [[ "$_smarthistory_dropdown_enabled" = "1" ]]; then
             && _sm_flag=${_smarthistory_dropdown_flags[$((_smarthistory_dropdown_selected+1))]}
         _smarthistory_dropdown_clear
         _smarthistory_dropdown_selected=0
-        # An option that takes a value: go on with the values.
-        [[ "$_sm_flag" == "+" && "$1" == "end" ]] && _smarthistory_dropdown_render
+        # An option that takes a value, or a folder: go on from there.
+        [[ "$_sm_flag" == [+/] && "$1" == "end" ]] && _smarthistory_dropdown_render
         return 0
     }
     # ^ `_smarthistory_dropdown_clear` already resets `_chosen`; the

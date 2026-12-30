@@ -3,6 +3,7 @@
 mod ag;
 mod browser;
 mod codegraph;
+#[cfg(unix)]
 mod complete;
 mod daemon;
 mod debounce;
@@ -261,6 +262,10 @@ enum Commands {
         /// The shell alias the command is, as `name=expansion`.
         #[arg(long, allow_hyphen_values = true)]
         alias: Option<String>,
+        /// Whether to run commands for values such as branch names:
+        /// `run`, `cached` (only use earlier output) or `off`.
+        #[arg(long, default_value = "run", value_parser = ["run", "cached", "off"])]
+        live: String,
         /// The most suggestions to print.
         #[arg(long, default_value_t = 100)]
         limit: usize,
@@ -1994,6 +1999,7 @@ fn print_config_list<W: std::fmt::Write>(f: &mut W, cfg: &Config) {
     let _ = writeln!(f, "  dropdown.hints = {}", if cfg.dropdown_hints { "on" } else { "off" });
     let _ = writeln!(f, "  dropdown.icons = {}", cfg.dropdown_icons);
     let _ = writeln!(f, "  complete.enabled = {}", if cfg.complete_enabled { "on" } else { "off" });
+    let _ = writeln!(f, "  complete.live = {}", if cfg.complete_live { "on" } else { "off" });
     let _ = writeln!(f, "  complete.history = {}", cfg.complete_history);
     let _ = writeln!(f, "  dropdown.panel = {}", cfg.dropdown_panel);
     let _ = writeln!(f, "  dropdown.minchars = {}", cfg.dropdown_min_chars);
@@ -2506,6 +2512,9 @@ pub struct Config {
     /// Whether the dropdown also suggests subcommands, options and
     /// values (`crate::complete`). Set via `complete.enabled=on|off`.
     complete_enabled: bool,
+    /// Whether that may run commands, for values such as branch names.
+    /// Set via `complete.live=on|off`.
+    complete_live: bool,
     /// How many history rows are listed above those suggestions. Set via
     /// `complete.history`.
     complete_history: usize,
@@ -3109,6 +3118,7 @@ impl Config {
             dropdown_look: "box".to_string(),
             dropdown_hints: false,
             complete_enabled: false,
+            complete_live: true,
             complete_history: 3,
             dropdown_icons: "ascii".to_string(),
             dropdown_panel: "none".to_string(),
@@ -3401,6 +3411,9 @@ impl Config {
                 },
                 "complete.enabled" => {
                     self.complete_enabled = crate::util::parse_bool(value, false);
+                }
+                "complete.live" => {
+                    self.complete_live = crate::util::parse_bool(value, true);
                 }
                 "complete.history" => match value.trim().parse::<usize>() {
                     Ok(n) => self.complete_history = n,
@@ -9570,10 +9583,18 @@ fn run_command(args: Args) -> anyhow::Result<()> {
     }
     // Neither needs the database, and `complete` runs on every key.
     match &args.command {
-        Commands::Complete { line, alias, limit } => {
-            crate::complete::print(line, alias.as_deref(), *limit);
+        #[cfg(unix)]
+        Commands::Complete { line, alias, live, limit } => {
+            let live = match live.as_str() {
+                "run" => crate::complete::Live::Run,
+                "cached" => crate::complete::Live::Cached,
+                _ => crate::complete::Live::Off,
+            };
+            crate::complete::print(line, alias.as_deref(), *limit, live);
             return Ok(());
         }
+        #[cfg(not(unix))]
+        Commands::Complete { .. } => anyhow::bail!("complete is only supported on Unix"),
         Commands::Specs { action: SpecsAction::Update } => return crate::specs::update(),
         Commands::Specs { action: SpecsAction::Status } => return crate::specs::status(),
         _ => {}
@@ -10775,6 +10796,9 @@ fn run_command(args: Args) -> anyhow::Result<()> {
                     "dropdown.look" => println!("{}", cfg.dropdown_look),
                     "complete.enabled" => {
                         println!("{}", if cfg.complete_enabled { "on" } else { "off" })
+                    }
+                    "complete.live" => {
+                        println!("{}", if cfg.complete_live { "on" } else { "off" })
                     }
                     "complete.history" => println!("{}", cfg.complete_history),
                     "dropdown.hints" => {

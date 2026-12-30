@@ -2068,6 +2068,16 @@ tmuxpaneoutputdir=~/custom-tmux
     }
 
     #[test]
+    fn complete_settings_parse_and_reject_bad_values() {
+        let mut cfg = Config::default();
+        assert_eq!((cfg.complete_enabled, cfg.complete_live, cfg.complete_history), (false, true, 3));
+        cfg.parse("complete.enabled=on\ncomplete.live=off\ncomplete.history=0\n");
+        assert_eq!((cfg.complete_enabled, cfg.complete_live, cfg.complete_history), (true, false, 0));
+        cfg.parse("complete.history=many\n");
+        assert_eq!(cfg.complete_history, 0);
+    }
+
+    #[test]
     fn panel_color_needs_an_rgb_background() {
         let panel = |bg: &str, fg: &str| Config::panel_css(&[("bg", bg.into()), ("fg", fg.into())]);
         assert_eq!(panel("#000000", "#ffffff").as_deref(), Some("#0f0f0f"));

@@ -146,7 +146,13 @@ fn shell_server_answers_like_a_direct_exec() {
 
     // `complete` reads the installed specs, in the client's `HOME`.
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    gz.write_all(br#"{"name":"tool","commands":{"start":{"about":"Go"},"stop":{"danger":true}}}"#).unwrap();
+    // The value isn't something a real tool has; `git` is one that may run.
+    gz.write_all(
+        br#"{"name":"tool","commands":{"start":{"about":"Go"},"stop":{"danger":true},
+            "show":{"args":[{"values":"version"}]}},
+            "values":{"version":{"run":["git","--version"],"line":"git {name} {about}","cache":"1m"}}}"#,
+    )
+    .unwrap();
     let gz = gz.finish().unwrap();
     let head = format!("signature\n{{\"format\":2,\"released\":1,\"tools\":{{\"tool\":[\"tool\",0,{}]}}}}\n", gz.len());
     std::fs::write(fx.home.join(".local/cache/smarthistory/completion-specs"), [head.as_bytes(), &gz[..]].concat())
@@ -154,9 +160,20 @@ fn shell_server_answers_like_a_direct_exec() {
     let args = ["complete", "--line", "tool st"];
     let (code, via_server, _) = send(&fx.socket, &request("RUN", &cwd, &env, &args));
     assert_eq!(code, 0);
-    assert_eq!(via_server, "st\ncommand\t.\tstart\tGo\ttool start\ncommand\t!\tstop\t\ttool stop\n");
+    assert_eq!(via_server, "st\t0\ncommand\t.\tstart\tGo\ttool start\ncommand\t!\tstop\t\ttool stop\n");
     let direct = fx.command().args(args).output().unwrap();
     assert_eq!(via_server, String::from_utf8_lossy(&direct.stdout));
+
+    // Without waiting for `git`, then with it, then from the cache.
+    let ask = |live| {
+        let args = ["complete", "--line", "tool show ", "--live", live];
+        send(&fx.socket, &request("RUN", &cwd, &env, &args)).1
+    };
+    assert_eq!(ask("off"), "");
+    assert_eq!(ask("cached"), "\t1\n");
+    let found = ask("run");
+    assert!(found.starts_with("\t0\nvalue\t.\tversion\t"), "{found}");
+    assert_eq!(ask("cached"), found);
 
     // Errors keep their exit code and stderr.
     let (code, _, err) = send(&fx.socket, &request("RUN", &cwd, &env, &["config", "get", "no.such.key"]));

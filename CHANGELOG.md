@@ -13,7 +13,9 @@ All notable changes to this project will be documented in this file.
 - zsh: `complete.enabled=on` adds subcommands, options and values with their
   descriptions to the live dropdown, for about 900 tools. Run
   `smarthistory specs update` once to download the specs, which come from
-  [figxit-specs](https://github.com/en3sis/figxit-specs).
+  [figxit-specs](https://github.com/en3sis/figxit-specs). Branches, hosts and
+  other values that take a command are fetched in the background;
+  `complete.live=off` turns that off.
 - zsh: `dropdown.limit=auto` sizes the live dropdown to the terminal.
 
 ### Changed

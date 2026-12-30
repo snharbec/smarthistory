@@ -3,10 +3,15 @@
 //!
 //! The zsh dropdown calls this on every key, so it must stay fast: it
 //! reads one spec, and prints one line per suggestion (see [`print`]).
+//! What takes longer is left for a second call, see [`values`].
+
+pub(crate) mod values;
 
 use crate::specs::{Arg, Choice, Command, OneOrMany, Opt, SpecFile, Value, names};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+pub(crate) use values::{Context, Live};
 
 /// Commands that run the command after them.
 const WRAPPERS: &[&str] = &["sudo", "doas", "command", "nohup", "time", "exec", "builtin", "noglob"];
@@ -108,6 +113,8 @@ pub(crate) enum Kind {
     Command,
     Option,
     Value,
+    File,
+    Folder,
 }
 
 /// A suggestion before it is matched against the typed word.
@@ -120,6 +127,11 @@ struct Row {
     about: String,
     /// Inserted in place of the name.
     insert: Option<String>,
+    /// How much of the typed word stays in front of the name, in bytes:
+    /// `src/` when completing a file in `src`.
+    base: usize,
+    /// Only insert it, even though nothing has to follow.
+    hold: bool,
     /// Follows the name (`=`, or a space if a value has to come next).
     suffix: String,
     priority: u8,
@@ -184,6 +196,17 @@ struct Position {
     /// The arguments still due for the last option.
     due: Vec<Arg>,
     due_values: Values,
+    /// The option they are for.
+    due_name: String,
+}
+
+/// The word being completed and what is around it.
+struct Typing<'a> {
+    tool: &'a str,
+    /// The command so far, ending with `typed`.
+    words: Vec<String>,
+    typed: &'a str,
+    context: &'a Context,
 }
 
 impl Position {
@@ -204,7 +227,7 @@ impl Position {
         self.options().find(|(key, ..)| names(key).any(|n| n == name))
     }
 
-    fn read(words: &[Word], file: &mut SpecFile) -> Option<Position> {
+    fn read(words: &[Word], file: &mut SpecFile, context: &Context) -> Option<Position> {
         let tool = words.first()?.text.rsplit('/').next()?;
         let none = Values::default();
         let spec = file.command(tool)?;
@@ -215,11 +238,29 @@ impl Position {
             only_arguments: false,
             due: Vec::new(),
             due_values: none,
+            due_name: String::new(),
         };
         for word in &words[1..words.len() - 1] {
-            here.step(&word.text, file);
+            match here.expansion(&word.text, tool, context) {
+                Some(expansion) => {
+                    for part in split(&expansion).unwrap_or_default().iter().filter(|w| !w.text.is_empty()) {
+                        here.step(&part.text, file);
+                    }
+                }
+                None => here.step(&word.text, file),
+            }
         }
         Some(here)
+    }
+
+    /// What `word` stands for if it is one of the tool's own aliases.
+    fn expansion(&self, word: &str, tool: &str, context: &Context) -> Option<String> {
+        let command = &self.innermost().command;
+        let first = self.levels.len() == 1 && self.arguments == 0 && self.due.is_empty() && !word.starts_with('-');
+        let aliases = command.aliases.as_ref().filter(|_| first && command.commands.find(word).is_none())?;
+        let rows = values::rows(tool, aliases, &[tool.to_string(), String::new()], context);
+        // `!` runs a shell command, which has nothing to do with the tool.
+        rows.into_iter().find(|r| r.name == word && !r.expands.starts_with('!')).map(|r| r.expands)
     }
 
     fn step(&mut self, word: &str, file: &mut SpecFile) {
@@ -264,6 +305,7 @@ impl Position {
             if !has_value && separate {
                 here.due = due;
                 here.due_values = values;
+                here.due_name = name.to_string();
             }
             true
         };
@@ -293,8 +335,24 @@ impl Position {
     }
 }
 
-/// The suggestions for one argument.
-fn argument_rows(arg: &Arg, values: &Values) -> Vec<Row> {
+/// The kind of path an argument is, going by its name.
+fn path_kind(name: &str) -> Option<&'static str> {
+    let name = name.trim_start_matches('-').to_ascii_lowercase();
+    let name = name.strip_suffix('s').unwrap_or(&name);
+    let is = |word: &&str| {
+        name.strip_suffix(*word).is_some_and(|before| !before.ends_with(|c: char| c.is_ascii_alphabetic()))
+    };
+    if ["file", "path", "pathspec", "filename", "filepath"].iter().any(is) {
+        Some("files")
+    } else if ["dir", "directory", "folder"].iter().any(is) || name.ends_with("directorie") {
+        Some("folders")
+    } else {
+        None
+    }
+}
+
+/// The suggestions for one argument. `owner` is the option it is for.
+fn argument_rows(arg: &Arg, owner: &str, values: &Values, typing: &Typing) -> Vec<Row> {
     let choice = |choice: &Choice| {
         let (name, about, show, insert, priority) = match choice {
             Choice::Name(name) => (name, None, None, None, None),
@@ -308,18 +366,103 @@ fn argument_rows(arg: &Arg, values: &Values) -> Vec<Row> {
             show,
             about: about.unwrap_or_default(),
             insert,
+            base: 0,
+            hold: false,
             suffix: String::new(),
             priority: priority.unwrap_or(DEFAULT_PRIORITY),
             danger: false,
         }
     };
     let mut rows: Vec<Row> = arg.choices.iter().map(choice).collect();
-    for name in arg.values.as_ref().map(OneOrMany::as_slice).unwrap_or_default() {
-        if let Some(value) = values.get(name) {
-            rows.extend(value.choices.iter().map(choice));
+    let mut sources: Vec<&str> =
+        arg.values.as_ref().map(OneOrMany::as_slice).unwrap_or_default().iter().map(String::as_str).collect();
+    if arg.values.is_none() && arg.choices.is_empty() {
+        sources.extend(path_kind(arg.name.as_deref().unwrap_or(owner)));
+    }
+    // The specs leave these to the program that reads them.
+    if typing.tool == "make" && arg.name.as_deref() == Some("target") {
+        sources.push("engine:make-targets");
+    }
+    for name in sources {
+        if name == "files" || name == "folders" || name.starts_with("files:") {
+            rows.extend(path_rows(name, typing));
+        } else if let Some(engine) = name.strip_prefix("engine:") {
+            rows.extend(values::engine_rows(engine, &typing.words, typing.context).into_iter().map(|found| {
+                // The point of these is that the shell expands them.
+                let insert = (engine == "variable-references").then(|| found.name.clone());
+                Row { insert, ..value_row(found, Kind::Value) }
+            }));
+        } else if let Some(value) = values.get(name) {
+            let mut found: Vec<Row> = value.choices.iter().map(choice).collect();
+            let kind = match value.kind.as_deref() {
+                Some("file") => Kind::File,
+                Some("folder") => Kind::Folder,
+                _ => Kind::Value,
+            };
+            let priority = value.priority.unwrap_or(DEFAULT_PRIORITY);
+            found.extend(
+                values::rows(typing.tool, value, &typing.words, typing.context)
+                    .into_iter()
+                    .map(|found| Row { priority, ..value_row(found, kind) }),
+            );
+            // `--features a,b`: complete the part after the last comma.
+            if let Some(separator) = &value.split {
+                let base = typing.typed.rfind(separator.as_str()).map_or(0, |at| at + separator.len());
+                let taken: Vec<&str> = typing.typed[..base].split(separator.as_str()).collect();
+                found.retain(|row| !taken.contains(&row.names[0].as_str()));
+                found.iter_mut().for_each(|row| row.base = base);
+            }
+            rows.extend(found);
         }
     }
+    if arg.many {
+        // Naming the same file or branch twice makes no sense.
+        let earlier = &typing.words[1..typing.words.len() - 1];
+        rows.retain(|row| row.base > 0 || !earlier.contains(&row.names[0]) || !arg.choices.is_empty());
+    }
     rows
+}
+
+fn value_row(found: values::Found, kind: Kind) -> Row {
+    Row {
+        kind,
+        names: vec![found.name],
+        show: Some(found.show).filter(|show| !show.is_empty()),
+        about: found.about,
+        insert: None,
+        base: 0,
+        hold: false,
+        suffix: String::new(),
+        priority: DEFAULT_PRIORITY,
+        danger: false,
+    }
+}
+
+/// `source` is `files`, `folders` or `files:` with a pattern, which can
+/// have a prefix such as `file://`.
+fn path_rows(source: &str, typing: &Typing) -> Vec<Row> {
+    let pattern = source.strip_prefix("files:");
+    let (scheme, pattern) = match pattern.and_then(|p| p.split_once("://")) {
+        Some((scheme, pattern)) => (format!("{scheme}://"), Some(pattern)),
+        None => (String::new(), pattern),
+    };
+    let Some(path) = typing.typed.strip_prefix(scheme.as_str()) else {
+        return vec![Row { hold: true, ..value_row(values::Found { name: scheme, ..Default::default() }, Kind::Value) }];
+    };
+    let folder = path.rfind('/').map_or(0, |at| at + 1);
+    values::paths(path, source == "folders", pattern.filter(|p| !p.is_empty()), typing.context)
+        .into_iter()
+        .map(|mut found| {
+            found.name.drain(..folder);
+            let kind = if found.name.ends_with('/') { Kind::Folder } else { Kind::File };
+            // A folder is only on the way to a file.
+            Row {
+                base: scheme.len() + folder,
+                hold: kind == Kind::Folder && source != "folders",
+                ..value_row(found, kind)
+            }
+        })
+        .collect()
 }
 
 fn argument_at(args: &[Arg], index: usize) -> Option<&Arg> {
@@ -335,6 +478,8 @@ fn command_rows(command: &Command) -> Vec<Row> {
             show: c.show.clone(),
             about: c.about.clone().unwrap_or_default(),
             insert: c.insert.clone(),
+            base: 0,
+            hold: false,
             suffix: if c.args.first().is_some_and(|a| !a.optional) { " " } else { "" }.to_string(),
             priority: c.priority.unwrap_or(if c.rare { RARE_PRIORITY } else { DEFAULT_PRIORITY }),
             danger: c.danger,
@@ -368,6 +513,8 @@ fn option_rows(here: &Position) -> Vec<Row> {
             show: o.show.clone(),
             about: about.unwrap_or_default(),
             insert: o.insert.clone(),
+            base: 0,
+            hold: false,
             suffix: if value_needed { separator } else { String::new() },
             priority: o.priority.unwrap_or(usual),
             danger: o.danger,
@@ -407,7 +554,34 @@ fn rank(name: &str, typed: &str) -> Option<u8> {
 
 /// What can come next on `line`. Also returns the part of the last word
 /// the suggestions were matched against.
-pub(crate) fn complete(line: &str, alias: Option<&str>, file: &mut SpecFile, limit: usize) -> (String, Vec<Suggestion>) {
+pub(crate) fn complete(
+    line: &str,
+    alias: Option<&str>,
+    file: &mut SpecFile,
+    limit: usize,
+    context: &Context,
+) -> (String, Vec<Suggestion>) {
+    let mut found = suggest(line, alias, file, limit, context);
+    if context.live == Live::Run {
+        // The second round is for what follows an alias of the tool: only
+        // then is it known which values are needed.
+        for _ in 0..2 {
+            if !values::run_pending(context) {
+                break;
+            }
+            found = suggest(line, alias, file, limit, context);
+        }
+    }
+    found
+}
+
+fn suggest(
+    line: &str,
+    alias: Option<&str>,
+    file: &mut SpecFile,
+    limit: usize,
+    context: &Context,
+) -> (String, Vec<Suggestion>) {
     let nothing = || (String::new(), Vec::new());
     // The widget turns `\n` in a suggestion into a line break.
     if line.contains(['\n', '\r']) || line.contains("\\n") || line.contains("\\r") {
@@ -431,22 +605,30 @@ pub(crate) fn complete(line: &str, alias: Option<&str>, file: &mut SpecFile, lim
             words.splice(..1, expansion);
         }
     }
-    let Some(here) = Position::read(&words, file) else { return nothing() };
+    let Some(here) = Position::read(&words, file, context) else { return nothing() };
     let Some(last) = words.last() else { return nothing() };
 
+    let tool = words[0].text.rsplit('/').next().unwrap_or_default();
+    let typing = |typed| {
+        let mut words: Vec<String> = words.iter().map(|w| w.text.clone()).collect();
+        words.pop();
+        words[0] = tool.to_string();
+        words.push(String::from(typed));
+        Typing { tool, words, typed, context }
+    };
     let mut typed = last.text.as_str();
     // What is already there of the word and stays: `--color=`.
     let mut kept = "";
     let mut rows = Vec::new();
     let is_option = typed.starts_with('-') && !here.only_arguments;
     if let Some(due) = here.due.first() {
-        rows = argument_rows(due, &here.due_values);
+        rows = argument_rows(due, &here.due_name, &here.due_values, &typing(typed));
         if is_option && due.optional {
             rows.extend(option_rows(&here));
         }
     } else if let Some((name, value)) = typed.split_once('=').filter(|_| is_option) {
         if let Some((_, option, values)) = here.option(name) {
-            rows = option.args.first().map(|arg| argument_rows(arg, values)).unwrap_or_default();
+            rows = option.args.first().map(|arg| argument_rows(arg, name, values, &typing(value))).unwrap_or_default();
         }
         kept = &typed[..=name.len()];
         typed = value;
@@ -455,9 +637,15 @@ pub(crate) fn complete(line: &str, alias: Option<&str>, file: &mut SpecFile, lim
         if here.arguments == 0 && !here.only_arguments {
             // Some tools have commands that look like options.
             rows = command_rows(&level.command);
+            if let Some(aliases) = level.command.aliases.as_ref().filter(|_| here.levels.len() == 1) {
+                rows.extend(values::rows(tool, aliases, &typing(typed).words, context).into_iter().map(|mut found| {
+                    found.about = format!("Alias for {}", found.expands);
+                    value_row(found, Kind::Command)
+                }));
+            }
         }
         if let Some(arg) = argument_at(&level.command.args, here.arguments) {
-            rows.extend(argument_rows(arg, &level.values));
+            rows.extend(argument_rows(arg, "", &level.values, &typing(typed)));
         }
         if (typed.is_empty() || is_option) && !here.only_arguments {
             rows.extend(option_rows(&here));
@@ -465,9 +653,17 @@ pub(crate) fn complete(line: &str, alias: Option<&str>, file: &mut SpecFile, lim
     }
 
     let before = &line[..last.start];
+    // Text the shell expands can be replaced, but not kept: that would
+    // need its original quoting.
+    let expands = line[last.start..].contains(['$', '`']);
+    let mut matched_from = None;
     let mut found: Vec<(u8, u8, Suggestion)> = Vec::new();
     let mut seen = HashSet::new();
     for row in rows {
+        if expands && (row.base > 0 || !kept.is_empty()) {
+            continue;
+        }
+        let (stays, typed) = typed.split_at(row.base);
         let best = row.names.iter().filter_map(|n| rank(n, typed).map(|r| (r, n))).min_by_key(|(r, _)| *r);
         let Some((rank, name)) = best else { continue };
         let insert = match &row.insert {
@@ -476,11 +672,12 @@ pub(crate) fn complete(line: &str, alias: Option<&str>, file: &mut SpecFile, lim
             None if row.kind == Kind::Command => name.clone(),
             None => escape(name),
         };
-        let line_after = format!("{before}{}{insert}{}", escape(kept), row.suffix);
+        let line_after = format!("{before}{}{}{insert}{}", escape(kept), escape(stays), row.suffix);
         // Nothing left to add.
         if line_after == line || !seen.insert(line_after.clone()) {
             continue;
         }
+        matched_from.get_or_insert(row.base);
         let clean = |text: &str| text.replace(|c: char| c.is_control(), " ");
         let label = match &row.show {
             Some(show) => clean(show),
@@ -497,36 +694,55 @@ pub(crate) fn complete(line: &str, alias: Option<&str>, file: &mut SpecFile, lim
                 label,
                 about: clean(&row.about),
                 line: line_after,
-                hold: row.danger || !row.suffix.is_empty(),
+                hold: row.hold || row.danger || !row.suffix.is_empty(),
                 danger: row.danger,
             },
         ));
     }
     // Stable, so equals stay in the order of the spec.
     found.sort_by_key(|(rank, priority, _)| (*rank, *priority));
-    let typed = typed.to_string();
+    let typed = typed[matched_from.unwrap_or(0)..].to_string();
     (typed, found.into_iter().take(limit).map(|(.., s)| s).collect())
 }
 
-/// One line with the typed part, then one per suggestion, tab-separated:
-/// kind, `!` (dangerous) or `+` (needs a value) or `.`, label,
-/// description, resulting line.
-pub(crate) fn print(line: &str, alias: Option<&str>, limit: usize) {
+/// The first line has the typed part and, after a tab, `1` if a call with
+/// [`Live::Run`] would find more, else `0`. Then one line per suggestion,
+/// tab-separated: kind, flag, label, description, resulting line. The flag
+/// is `!` (dangerous), `+` (needs more), `/` (a folder) or `.`.
+pub(crate) fn print(line: &str, alias: Option<&str>, limit: usize, live: Live) {
     use std::fmt::Write;
     // No specs, no suggestions: the dropdown then shows history only.
     let Ok(mut file) = SpecFile::open(&crate::specs::path()) else { return };
-    let (typed, suggestions) = complete(line, alias, &mut file, limit);
-    if suggestions.is_empty() {
+    let socket = crate::shell_server::socket_path();
+    // Private to the user, or not used at all.
+    let private = crate::shell_server::prepare_socket_dir(&socket).is_ok();
+    let context = Context {
+        live: if private { live } else { Live::Off },
+        cwd: std::env::current_dir().unwrap_or_default(),
+        home: std::env::var_os("HOME").unwrap_or_default().into(),
+        cache: socket.with_file_name("complete"),
+        pending: RefCell::default(),
+    };
+    let (typed, suggestions) = complete(line, alias, &mut file, limit, &context);
+    let pending = !context.pending.borrow().is_empty();
+    if suggestions.is_empty() && !pending {
         return;
     }
-    let mut out = format!("{}\n", typed.replace(['\t', '\n'], " "));
+    let mut out = format!("{}\t{}\n", typed.replace(['\t', '\n'], " "), u8::from(pending));
     for s in suggestions {
         let kind = match s.kind {
             Kind::Command => "command",
             Kind::Option => "option",
             Kind::Value => "value",
+            Kind::File => "file",
+            Kind::Folder => "folder",
         };
-        let flag = if s.danger { "!" } else if s.hold { "+" } else { "." };
+        let flag = match s.kind {
+            _ if s.danger => "!",
+            _ if s.hold => "+",
+            Kind::Folder => "/",
+            _ => ".",
+        };
         if s.line.contains(['\t', '\n']) {
             continue;
         }
@@ -561,18 +777,35 @@ mod tests {
     const PAINT: &str = r#"{"name":"paint","wholeFlags":true,
         "args":[{"choices":["a file","b"]},{"many":true,"choices":["x","y"]}],
         "options":{"-size":{"args":[{"choices":["big"]}]}}}"#;
+    const EDIT: &str = r#"{"name":"edit","args":[{"name":"FILE","many":true}],
+        "options":{"--dir":{"args":[{}]},"--with":{"args":[{"values":"parts"}]},
+                   "--say":{"args":[{"values":"said"}]}},
+        "aliases":{"run":["edit","aliases"],"line":"{name}={expands}"},
+        "values":{"parts":{"split":",","choices":["a","b","c"]},
+                  "said":{"run":["git","--exec-path"],"cache":"1m","about":"Path"}}}"#;
 
     struct Specs(std::path::PathBuf);
     impl Specs {
         fn new(name: &str) -> Specs {
             let path = std::env::temp_dir().join(format!("sh-complete-{}-{name}", std::process::id()));
             let entries =
-                [("git", "git", GIT), ("git/checkout", "git/checkout", CHECKOUT), ("paint", "paint", PAINT)];
+                [("git", "git", GIT), ("git/checkout", "git/checkout", CHECKOUT), ("paint", "paint", PAINT), ("edit", "edit", EDIT)];
             std::fs::write(&path, crate::specs::tests::pack(1, &entries)).unwrap();
             Specs(path)
         }
         fn all(&self, line: &str, alias: Option<&str>) -> Vec<Suggestion> {
-            complete(line, alias, &mut SpecFile::open(&self.0).unwrap(), 100).1
+            self.run(line, alias, &self.context(Live::Off))
+        }
+        fn context(&self, live: Live) -> Context {
+            let folder = self.0.with_extension("d");
+            std::fs::create_dir_all(folder.join("src/deep dir")).unwrap();
+            std::fs::write(folder.join("src/main.rs"), "").unwrap();
+            std::fs::write(folder.join("notes.txt"), "").unwrap();
+            let cache = folder.with_extension("cache");
+            Context { live, cwd: folder.clone(), home: folder, cache, pending: RefCell::default() }
+        }
+        fn run(&self, line: &str, alias: Option<&str>, context: &Context) -> Vec<Suggestion> {
+            complete(line, alias, &mut SpecFile::open(&self.0).unwrap(), 100, context).1
         }
         fn lines(&self, line: &str) -> Vec<String> {
             self.all(line, None).into_iter().map(|s| s.line).collect()
@@ -581,6 +814,8 @@ mod tests {
     impl Drop for Specs {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_dir_all(self.0.with_extension("d"));
+            let _ = std::fs::remove_dir_all(self.0.with_extension("cache"));
         }
     }
 
@@ -675,6 +910,36 @@ mod tests {
         assert_eq!(lines("g sta", "g=git"), ["g sta".to_string() + "sh"]);
         assert_eq!(lines("gc --al", "gc=git commit -v"), ["gc --all"]);
         assert_eq!(lines("g sta", "other=git"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn suggests_paths() {
+        let specs = Specs::new("paths");
+        assert_eq!(specs.lines("edit "), ["edit notes.txt", "edit src/", "edit --dir ", "edit --with ", "edit --say "]);
+        let all = specs.all("edit src/", None);
+        assert_eq!((all[0].kind, all[0].label.as_str(), all[0].line.as_str()), (Kind::Folder, "deep dir/", r"edit src/deep\ dir/"));
+        assert!(all[0].hold, "a folder is no file");
+        assert_eq!(specs.lines("edit notes.txt n"), Vec::<String>::new(), "given already");
+        assert_eq!(specs.lines("edit --dir s"), ["edit --dir src/"], "a folder, by the option's name");
+        assert!(!specs.all("edit --dir s", None)[0].hold);
+        assert_eq!(specs.lines("edit ~/n"), ["edit ~/notes.txt"]);
+        assert!(specs.lines("edit $HOME/n").is_empty());
+        assert_eq!(specs.lines("edit --with a,"), ["edit --with a,b", "edit --with a,c"]);
+        assert_eq!(path_kind("PATHSPEC"), Some("files"));
+        assert_eq!(path_kind("profile"), None);
+    }
+
+    #[test]
+    fn marks_what_needs_a_second_call() {
+        let specs = Specs::new("live");
+        let context = specs.context(Live::Cached);
+        assert!(specs.run("edit --say ", None, &context).is_empty());
+        assert_eq!(context.pending.borrow().len(), 1);
+        let found = specs.run("edit --say ", None, &specs.context(Live::Run));
+        assert_eq!((found.len(), found[0].about.as_str()), (1, "Path"));
+        let context = specs.context(Live::Cached);
+        assert_eq!(specs.run("edit --say ", None, &context), found);
+        assert!(context.pending.borrow().is_empty());
     }
 
     #[test]
