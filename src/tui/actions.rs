@@ -251,13 +251,10 @@ impl App {
                 self.stage_project_selection();
             }
             crate::tui::mode::ModeKind::Worktree => {
-                // `;...` queries are git-worktree rows (tagged
-                // `mode == "directory"`, same as Directories/Zoxide).
-                // Selecting one stages `cd <abs-path>` directly — no
-                // extra "save this directory?" detour, unlike
-                // `stage_zoxide_selection`; that's zoxide-specific UX
-                // this mode doesn't need.
-                self.stage_directory_selection();
+                // `;...` queries are git-worktree rows. Switches to the
+                // worktree's running session or opens a new one, once
+                // the background lookup finishes.
+                self.stage_worktree_selection();
             }
             crate::tui::mode::ModeKind::Source => {
                 // `|...` queries are source directories. Opens the
@@ -450,10 +447,19 @@ impl App {
             self.set_status_message("no worktree selected".to_string());
             return;
         };
+        if row.source == crate::tui::mode::worktree_switch::SOURCE_BRANCH {
+            self.set_status_message("this branch has no worktree to dispose".to_string());
+            return;
+        }
         let path = row.directory.clone();
         let label = row.command.clone();
+        // Outside a repository the rows come from several, so each names
+        // its own.
+        let row_root = std::path::PathBuf::from(&row.workspace_label);
         let cwd = std::env::current_dir().unwrap_or_default();
-        let Some(repo_root) = crate::tui::mode::worktree::find_repo_root(&cwd) else {
+        let Some(repo_root) = crate::tui::mode::worktree::find_repo_root(&cwd)
+            .or_else(|| (!row_root.as_os_str().is_empty()).then_some(row_root))
+        else {
             self.set_status_message("not inside a git repository".to_string());
             return;
         };
@@ -1129,261 +1135,21 @@ impl App {
                 return;
             }
         }
-        // `.command` chain. If
-        // the directory (or an
-        // ancestor) has a
-        // `.command` file, run
-        // it with the
-        // directory as the
-        // first argument. The
-        // lookup walks up the
-        // parent tree, so a
-        // `project/.command`
-        // fires for any
-        // selection under
-        // `project/`. The
-        // `.command` is run
-        // *inside* the new
-        // session (so it
-        // affects the new
-        // session's
-        // environment) via
-        // `tmux send-keys`.
-        // For the `T`-marked
-        // branch (jumping to
-        // an existing pane)
-        // we still run the
-        // command, since the
-        // user explicitly
-        // picked the row and
-        // we shouldn't second-
-        // guess their intent.
-        //
-        // Form:
-        //   tmux send-keys -t <pane> "sh <command-file> <dir>" Enter
-        //
-        // The `sh` wrapper
-        // means the file
-        // doesn't need to be
-        // executable. The
-        // first argument is
-        // always the selected
-        // directory; the
-        // .command script can
-        // use `$1` (or `$@`
-        // for the full arg
-        // list) to read it.
-        //
-        // The chain uses `;`
-        // (not `&&`) for the
-        // `T`-marked branch:
-        // the user wants the
-        // jump to happen
-        // even if the
-        // .command script
-        // fails. A `.command`
-        // author who needs
-        // the jump to fail
-        // on script failure
-        // can `exit 1` from
-        // the script and the
-        // user will see the
-        // non-zero exit in
-        // the parent shell.
-        //
-        // For the unmarked
-        // branch (new
-        // session) we *wait*
-        // for the .command
-        // to finish before
-        // switch-client, so
-        // the user lands in
-        // a session that
-        // already has the
-        // project set up.
-        // This is `&&`
-        // between the
-        // command and the
-        // switch-client.
-        if let Some(cmd_path) = crate::util::find_command_file(std::path::Path::new(directory)) {
-            let path_for_arg = crate::util::expand_home(directory).into_owned();
-            let quoted_arg = crate::util::shell_quote(&path_for_arg);
-            let quoted_cmd = crate::util::shell_quote(&cmd_path.display().to_string());
-            // The script body:
-            // `sh <file> <dir>`.
-            // The first argument
-            // is always the
-            // selected directory
-            // (the user said so).
-            let command_run = format!("sh {} {}", quoted_cmd, quoted_arg);
-            if let Some(pane_id_inner) = pane_id.as_ref() {
-                // T-marked
-                // branch: chain
-                // the bootstrap
-                // via
-                // `self.multiplexer.send_in_pane_command`
-                // (tmux
-                // `send-keys`,
-                // herdr
-                // `pane send-text`).
-                // The
-                // existing
-                // `selection`
-                // (the focus
-                // command
-                // staged
-                // above) is
-                // preserved;
-                // the
-                // bootstrap
-                // script
-                // appends
-                // after a `;`
-                // so the
-                // jump still
-                // happens
-                // even on
-                // script
-                // failure.
-                // If the
-                // backend
-                // can't build
-                // a
-                // send-in-pane
-                // command
-                // (the id is
-                // stale,
-                // etc.), we
-                // silently
-                // keep the
-                // bare focus
-                // command
-                // already
-                // staged; the
-                // user gets
-                // their jump
-                // even if the
-                // bootstrap
-                // script
-                // doesn't
-                // run.
-                if let Some(send_cmd) = self
-                    .multiplexer
-                    .send_in_pane_command(pane_id_inner, &command_run)
-                {
-                    let existing = self.selection.take().unwrap_or_default();
-                    self.selection = Some(format!("{} ; {}", existing, send_cmd));
-                }
-            } else {
-                // Unmarked
-                // branch.
-                // For tmux:
-                // the
-                // bootstrap
-                // script
-                // runs
-                // *inside*
-                // the new
-                // session's
-                // first
-                // command
-                // position
-                // (the
-                // session is
-                // created
-                // with the
-                // project
-                // already
-                // set up
-                // when
-                // `switch-client`
-                // takes
-                // effect).
-                // The shape:
-                //   tmux new-session -d -s NAME -c DIR ; sh FILE DIR ; tmux switch-client -t NAME
-                // For herdr:
-                // `workspace create`
-                // doesn't
-                // currently
-                // accept a
-                // startup
-                // command,
-                // so we
-                // degrade
-                // to the
-                // bare
-                // create
-                // command
-                // already
-                // staged
-                // (the
-                // bootstrap
-                // script
-                // would
-                // need to
-                // be
-                // re-run
-                // after
-                // the
-                // workspace
-                // is up).
-                // The
-                // user can
-                // re-select
-                // the row
-                // to
-                // retry
-                // the
-                // bootstrap
-                // once the
-                // workspace
-                // is
-                // open —
-                // smarthistory
-                // has no
-                // way to
-                // chain a
-                // send-text
-                // to a
-                // workspace
-                // it
-                // doesn't
-                // yet
-                // know
-                // the id
-                // of.
-                if self.multiplexer.name() == "tmux" {
-                    let path = crate::util::expand_home(directory).into_owned();
-                    let name = std::path::Path::new(&path)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("smarthistory")
-                        .to_string();
-                    let quoted_path = crate::util::shell_quote(&path);
-                    let quoted_name = crate::util::shell_quote(&name);
-                    self.selection = Some(format!(
-                        "tmux new-session -d -s {} -c {}; \
-                                 sh {} {}; \
-                                 tmux switch-client -t {}",
-                        quoted_name, quoted_path, quoted_cmd, quoted_arg, quoted_name
-                    ));
-                }
-                // For herdr
-                // (or any
-                // other
-                // backend
-                // without
-                // a
-                // create-with-command
-                // flag),
-                // the bare
-                // `create_command`
-                // is
-                // already
-                // staged.
-                // No-op
-                // here.
-            }
+        // Run the directory's `.command` script, if any, in the pane or
+        // session just staged.
+        if let Some(staged) = self.selection.take() {
+            let path = crate::util::expand_home(directory).into_owned();
+            let name = std::path::Path::new(&path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("smarthistory");
+            self.selection = Some(crate::tui::mode::worktree_switch::with_command_file(
+                &*self.multiplexer,
+                directory,
+                name,
+                pane_id.as_deref(),
+                staged,
+            ));
         }
         self.pick_mode = Some(PickMode::Run);
     }
@@ -1501,6 +1267,34 @@ impl App {
         });
     }
 
+    // Rendering and Enter must agree: a saved session matches by name,
+    // not by cwd. Several named sessions may share the same directory.
+    pub(super) fn saved_session_pane(&self, name: &str) -> Option<&str> {
+        self.tmux_windows.iter()
+            .find(|w| w.workspace_label == name.trim())
+            .map(|w| w.pane_id.as_str())
+    }
+
+    fn pane_host_def(&self, row: &HistoryRow) -> Option<&HostDef> {
+        // Host rows are sorted by recency; their synthetic ids retain config order.
+        self.host_defs.get((-row.id - 25_001) as usize)
+    }
+
+    pub(super) fn saved_host_pane(&self, row: &HistoryRow) -> Option<&str> {
+        let def = self.pane_host_def(row)?;
+        let target = if def.hostname.is_empty() { &def.host } else { &def.hostname };
+        let tmux = self.multiplexer.name() == "tmux";
+        self.tmux_windows.iter().find(|w| {
+            if tmux {
+                w.current_command.starts_with("ssh")
+                    && (w.current_command.contains(&row.directory) || w.current_command.contains(target))
+            } else {
+                w.workspace_label == row.command
+                    || w.workspace_label.strip_prefix("host:") == Some(row.command.as_str())
+            }
+        }).map(|w| w.pane_id.as_str())
+    }
+
     /// Stage the panes (`*`) mode selection.
     ///
     /// Extracted from the legacy monolithic
@@ -1570,10 +1364,7 @@ impl App {
                 // of which was ever a real focusable target, so this
                 // replaces a staged command that always silently
                 // failed with something actually useful.
-                if matches!(
-                    row.source.as_str(),
-                    "workspace-group" | "sessions" | "hosts" | "zoxide" | "worktree"
-                ) {
+                if is_pane_group(row) {
                     self.toggle_pane_group_collapsed(&row.command.clone());
                     return;
                 }
@@ -1637,6 +1428,8 @@ impl App {
             "directory" => {
                 if row.source == "zoxide" {
                     self.stage_zoxide_selection();
+                } else if row.source == crate::tui::mode::worktree_switch::SOURCE_WORKTREE {
+                    self.stage_worktree_selection();
                 } else {
                     self.stage_directory_selection();
                 }
@@ -1655,7 +1448,10 @@ impl App {
                 if pane_id.is_empty() {
                     return;
                 }
-                if let Some(cmd) = self.multiplexer.focus_pane(&pane_id, &tab_id) {
+                let session = self.pane_session(&pane_id);
+                if let Some(cmd) =
+                    self.multiplexer.focus_pane_in(&pane_id, session.as_deref(), &tab_id)
+                {
                     self.selection = Some(cmd);
                     self.pick_mode = Some(PickMode::Run);
                     // Record this pane's
@@ -1694,7 +1490,7 @@ impl App {
                 }
             }
             "session" => {
-                let name = row.command.clone().trim().to_string();
+                let name = row.command.trim();
                 let dir = row.directory.clone();
                 let exec = row.comment.clone();
                 let quoted_exec = crate::util::shell_quote(&exec);
@@ -1711,26 +1507,8 @@ impl App {
                 } else {
                     abs.clone()
                 };
-                let quoted_label = crate::util::shell_quote(&name);
-                // Check if a workspace with a matching LABEL already
-                // exists. The session's display name (e.g.
-                // `Proxmox`, `Downloads`) is matched against the
-                // workspace's `workspace_label` (the human-readable
-                // name from `herdr workspace list`'s `label` field).
-                // This is different from the host matcher (which
-                // matches by label too) and from the old directory-
-                // based matcher (which checked if any pane's cwd
-                // matched the session's `dir` — that was too
-                // broad: a pane running in the same directory but
-                // under a different workspace label would falsely
-                // match, preventing the user from creating a new
-                // dedicated workspace).
-                let existing = self
-                    .tmux_windows
-                    .iter()
-                    .find(|w| w.workspace_label == name)
-                    .map(|w| w.pane_id.clone());
-                let cmd = if let Some(ref pane_id) = existing {
+                let quoted_label = crate::util::shell_quote(name);
+                let cmd = if let Some(pane_id) = self.saved_session_pane(name) {
                     // Workspace exists — focus it (+ optionally exec).
                     if self.multiplexer.name() == "herdr" {
                         let ws_id = pane_id.split(':').next().unwrap_or(pane_id);
@@ -1743,10 +1521,10 @@ impl App {
                             )
                         }
                     } else {
-                        format!(
-                            "tmux select-pane -t {} && tmux switch-client -t {}",
-                            pane_id, pane_id
-                        )
+                        // tmux and Rex: the backend's own pane focus
+                        // (`tmux select-pane && switch-client`, or
+                        // `smarthistory rex focus-pane`).
+                        self.multiplexer.focus_pane(pane_id, "").unwrap_or_default()
                     }
                 } else {
                     // No existing workspace — create one.
@@ -1765,7 +1543,7 @@ impl App {
                     } else {
                         let base = self
                             .multiplexer
-                            .create_command(std::path::Path::new(&abs), &name)
+                            .create_command(std::path::Path::new(&abs), name)
                             .unwrap_or_default();
                         if exec.is_empty() {
                             base
@@ -1792,20 +1570,7 @@ impl App {
                 // `host_defs` index
                 // directly).
                 let display_name = row.command.clone();
-                let connection_string = row.directory.clone();
-                // The synthetic id
-                // scheme is
-                // `-25_000 - <position>` (set by
-                // `fetch_session_panes_impl`),
-                // so the
-                // position in
-                // `self.hosts` /
-                // `self.host_defs` is
-                // `-row.id - 25_000 - 1`
-                // (0-indexed).
-                let host_pos = (-row.id - 25_000 - 1) as usize;
-                let host_def = self.host_defs.get(host_pos).cloned();
-                let host_def = match host_def {
+                let host_def = match self.pane_host_def(row) {
                     Some(d) => d,
                     None => {
                         // The id
@@ -1832,61 +1597,9 @@ impl App {
                 // the flags that are actually set. Shared with
                 // `smarthistory pane-exec` via `HostDef::ssh_command`.
                 let ssh_body = host_def.ssh_command();
-                let target = if host_def.hostname.is_empty() {
-                    host_def.host.clone()
-                } else {
-                    host_def.hostname.clone()
-                };
                 let quoted_body = crate::util::shell_quote(&ssh_body);
                 let exec = host_def.exec.clone();
-                // Match against
-                // existing
-                // workspaces. tmux:
-                // any pane whose
-                // `current_command`
-                // starts with
-                // `ssh` and contains
-                // the connection
-                // string. herdr:
-                // any workspace
-                // whose
-                // `workspace_label`
-                // matches the host's
-                // display name
-                // (herdr's
-                // foreground-command
-                // field is empty).
-                let existing_pane_id: Option<String> = if self.multiplexer.name() == "tmux" {
-                    self.tmux_windows
-                        .iter()
-                        .find(|w| {
-                            w.current_command.starts_with("ssh")
-                                && (w.current_command.contains(&connection_string)
-                                    || w.current_command.contains(&target))
-                        })
-                        .map(|w| w.pane_id.clone())
-                } else {
-                    // herdr: match by
-                    // workspace
-                    // label. We
-                    // accept the
-                    // host's display
-                    // name OR a
-                    // `host:<name>`
-                    // label (the
-                    // user might
-                    // have manually
-                    // renamed the
-                    // workspace).
-                    self.tmux_windows
-                        .iter()
-                        .find(|w| {
-                            w.workspace_label == display_name
-                                || w.workspace_label == format!("host:{}", display_name)
-                        })
-                        .map(|w| w.pane_id.clone())
-                };
-                let cmd = if let Some(ref pane_id) = existing_pane_id {
+                let cmd = if let Some(pane_id) = self.saved_host_pane(row) {
                     // Workspace
                     // already
                     // exists —
@@ -1917,28 +1630,13 @@ impl App {
                                 )
                         }
                     } else {
-                        // tmux:
-                        // focus the
-                        // pane
-                        // (the
-                        // `ssh`
-                        // body is
-                        // already
-                        // running
-                        // there).
-                        if exec.is_empty() {
-                            format!(
-                                "tmux select-pane -t {} && tmux switch-client -t {}",
-                                pane_id, pane_id,
-                            )
-                        } else {
-                            format!(
-                                    "tmux select-pane -t {} && tmux switch-client -t {} && tmux send-keys -t {} {} Enter",
-                                    pane_id,
-                                    pane_id,
-                                    pane_id,
-                                    crate::util::shell_quote(&exec),
-                                )
+                        // tmux and Rex: focus the pane through the
+                        // backend (the `ssh` body is already running
+                        // there), then type the post-connect command.
+                        let focus = self.multiplexer.focus_pane(pane_id, "").unwrap_or_default();
+                        match self.multiplexer.send_in_pane_command(pane_id, &exec) {
+                            Some(send) if !exec.is_empty() => format!("{focus} && {send}"),
+                            _ => focus,
                         }
                     }
                 } else {
@@ -2003,6 +1701,19 @@ impl App {
                                     crate::util::shell_quote(&exec),
                                 )
                         }
+                    } else if let Some(cmd) = {
+                        // A backend with a one-shot "new session
+                        // running these lines" form (Rex): type the
+                        // `ssh` body, then the post-connect command.
+                        let home = std::env::var("HOME").unwrap_or_default();
+                        let mut lines = vec![ssh_body.as_str()];
+                        if !exec.is_empty() {
+                            lines.push(exec.as_str());
+                        }
+                        self.multiplexer
+                            .create_running_command(std::path::Path::new(&home), &display_name, &lines)
+                    } {
+                        cmd
                     } else {
                         // tmux:
                         // create a

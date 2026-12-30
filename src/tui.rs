@@ -1760,20 +1760,14 @@ pub(crate) struct App {
     /// per real snapshot (i.e. once per actual panes-list change),
     /// not once per tick.
     pane_cmdlines_spawned_for_snapshot: Option<u64>,
-    /// When the `*` rows were built from the shell server's cached
-    /// snapshot (`crate::mux_state`), the background live fetch that
-    /// replaces them if anything changed. See `process_live_panes`.
-    live_panes_request: Option<mpsc::Receiver<Vec<crate::multiplexer::CurrentPaneInfo>>>,
-    /// The unfiltered cached rows the current `session_panes` were
-    /// built from, compared against the live result.
-    panes_from_cache: Option<Vec<crate::multiplexer::CurrentPaneInfo>>,
-    /// A live result that differs from the cache, consumed by the next
-    /// `refresh_session_panes_impl`.
-    pending_live_panes: Option<Vec<crate::multiplexer::CurrentPaneInfo>>,
+    /// Background updates, including independent replies from Rex hosts.
+    live_panes_request: Option<mpsc::Receiver<crate::multiplexer::PaneUpdate>>,
+    /// Unfiltered snapshot, retained across query and configuration changes.
+    pane_snapshot: Option<Vec<crate::multiplexer::CurrentPaneInfo>>,
     /// herdr pane cmdlines from the cached snapshot (pane id → cmdline),
     /// used instead of the per-pane background lookup when complete.
     cached_pane_cmdlines: std::collections::HashMap<String, String>,
-    /// The `*`-mode rows on screen (data indices `first..end`),
+    /// The `*`-mode rows on screen (bottom-first data indices `first..end`),
     /// written by `draw_list`. The number keys (`panes_number_jump`)
     /// and the `1`..`9`, `0` badges both come from
     /// `panes_jump_targets` over this window, so they always agree.
@@ -2156,6 +2150,9 @@ pub(crate) struct App {
     /// The overlay's running background step. Dropping it on cancel
     /// discards a late result.
     source_job: Option<mpsc::Receiver<crate::tui::mode::source::SourceJobResult>>,
+    /// What `;` (worktree) mode lists, from entering the mode until
+    /// leaving it.
+    worktree_listing: Option<crate::tui::mode::worktree_switch::WorktreeListing>,
 
     /// Per-pane `last_touched` map (Unix
     /// epoch seconds, keyed by `pane_id`).
@@ -2202,6 +2199,10 @@ pub(crate) struct App {
     /// per symbol, which was the dominant
     /// cost of opening tags mode.
     tags_source_cache: std::collections::HashMap<std::path::PathBuf, String>,
+
+    /// Highlighted first lines of files, for the `/`, `@` and `!`
+    /// previews. See [`App::file_head_preview`].
+    file_head_cache: std::collections::HashMap<(std::path::PathBuf, bool), FileHead>,
 
     /// Lazily-opened read-only client over the local
     /// `.codegraph/codegraph.db` index. `None` until
@@ -2890,7 +2891,51 @@ impl App {
         }
     }
 
-    /// Read the first N lines of a note file for the preview pane.
+    /// The highlighted first `SOURCE_CONTEXT_LINES` lines of `path`,
+    /// or `None` if there is nothing to show (missing, empty or
+    /// binary file).
+    ///
+    /// Previews are looked up before every frame, so both outcomes
+    /// are remembered until the file or the light/dark theme changes.
+    pub(crate) fn file_head_preview(&mut self, path: &std::path::Path) -> Option<&str> {
+        /// Plenty for browsing; keeps a long session from growing.
+        const MAX_CACHED: usize = 256;
+
+        let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
+        let stamp = (meta.modified().ok(), meta.len());
+        let key = (path.to_path_buf(), crate::highlight::is_light_theme());
+        if self.file_head_cache.get(&key).is_none_or(|head| head.stamp != stamp) {
+            let preview = crate::files::read_preview_bytes(path).map(|text| {
+                let head = text
+                    .lines()
+                    .take(SOURCE_CONTEXT_LINES)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                crate::highlight::highlight_with_bat_auto(&head, &path.to_string_lossy())
+                    .unwrap_or(head)
+            });
+            if self.file_head_cache.len() >= MAX_CACHED {
+                self.file_head_cache.clear();
+            }
+            self.file_head_cache.insert(key.clone(), FileHead { stamp, preview });
+        }
+        self.file_head_cache.get(&key)?.preview.as_deref()
+    }
+
+    /// Show the first lines of `path` as the output of row `idx`.
+    /// Leaves the row alone if there is no preview.
+    pub(crate) fn show_file_head(&mut self, idx: usize, path: &std::path::Path) {
+        let Some(preview) = self.file_head_preview(path).map(str::to_string) else {
+            return;
+        };
+        if let Some(row) = self.merged_rows.get_mut(idx)
+            && row.output != preview
+        {
+            row.output = preview;
+        }
+    }
+
+    /// Read a whole note file.
     fn read_note_preview(&self, filename: &str) -> String {
         let Some(ref notes_dir) = self.notes_dir else {
             return String::new();
@@ -3180,32 +3225,46 @@ impl App {
     /// would flash the row's tab id for a frame). A no-op outside the
     /// `*` mode.
     fn refetch_panes_rows_keep_previews(&mut self) {
-    if self.is_panes_query() {
+        if !self.is_panes_query() {
+            return;
+        }
         let mut old_previews: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
         for row in &self.rows {
-            if row.mode == "pane" && !row.preview.is_empty() {
-                old_previews.insert(row.session_id.clone(), row.preview.clone());
+            if let Some(pane) = crate::tui::mode::panes::preview_pane_id(row)
+                && !row.preview.is_empty()
+            {
+                old_previews.insert(pane.to_string(), row.preview.clone());
             }
         }
         self.rows = self.fetch().unwrap_or_default();
         // Restore the previews onto the
         // matching new rows.
         for row in self.rows.iter_mut() {
-            if row.mode == "pane"
-                && let Some(preview) = old_previews.get(&row.session_id)
+            if let Some(preview) = crate::tui::mode::panes::preview_pane_id(row)
+                .and_then(|pane| old_previews.get(pane))
             {
                 row.preview = preview.clone();
             }
         }
-        self.merged_rows = self.build_merged_rows();
-    }
-        // A live swap can shrink the list under the cursor.
-        let n = self.merged_rows.len();
-        if let Some(sel) = self.list_state.selected()
-            && sel >= n
-        {
-            self.list_state.select(n.checked_sub(1));
+        // New sessions can appear above a saved destination. Keep Enter
+        // pointing at the selected target, not its former screen position.
+        let merged = self.build_merged_rows();
+        let selected = self.selected_row().and_then(|old| {
+            merged.iter().position(|row| {
+                row.mode == old.mode && row.source == old.source
+                    && if matches!(old.mode.as_str(), "workspace" | "pane") {
+                        row.session_id == old.session_id
+                    } else {
+                        row.id == old.id
+                    }
+            })
+        });
+        self.merged_rows = merged;
+        if selected.is_some() {
+            self.list_state.select(selected);
+        } else {
+            self.select_initial_row();
         }
     }
 
@@ -3243,19 +3302,21 @@ impl App {
         let Some(rx) = self.live_panes_request.as_ref() else {
             return;
         };
-        let rows = match rx.try_recv() {
-            Ok(rows) => rows,
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.live_panes_request = None;
-                return;
+        let mut changed = false;
+        let snapshot = self.pane_snapshot.get_or_insert_default();
+        loop {
+            match rx.try_recv() {
+                Ok(update) => changed |= update.apply(snapshot),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.live_panes_request = None;
+                    break;
+                }
             }
-        };
-        self.live_panes_request = None;
-        if self.panes_from_cache.as_ref() == Some(&rows) {
+        }
+        if !changed {
             return;
         }
-        self.pending_live_panes = Some(rows);
         self.session_panes.clear();
         if self.is_panes_query() {
             crate::tui::mode::panes::refresh_session_panes(self);
@@ -3868,6 +3929,13 @@ impl App {
             // starts from a clean slate.
             self.llm_debounce_started = None;
             self.llm_in_flight = false;
+            // Nobody is waiting for a pending suggestion any more.
+            if let Some(request) = self
+                .llm_request
+                .take_if(|r| matches!(r.request_type, LlmRequestType::Preview { .. }))
+            {
+                request.cancelled.store(true, Ordering::Relaxed);
+            }
             self.llm_preview = None;
             self.llm_preview_description = None;
         }
@@ -3937,29 +4005,11 @@ impl App {
     ///   spam the debounce was
     ///   designed to prevent.
     ///
-    /// - **LLM (`=`)**: force-fire the
-    ///   LLM auto-call. The
-    ///   `llm_touch()` call from
-    ///   `push_char` arms the 1s
-    ///   debounce; we override
-    ///   that here so the call
-    ///   fires on the same frame
-    ///   as the keystroke. The
-    ///   user has typed a
-    ///   description; they want
-    ///   to see a preview now,
-    ///   not after 1s of typing
-    ///   latency. (The 1s
-    ///   debounce is still in
-    ///   place for the cases
-    ///   where the user is
-    ///   mid-edit and the call
-    ///   is already in flight
-    ///   — `llm_in_flight` short-
-    ///   circuits the auto-call
-    ///   path until the
-    ///   in-flight call
-    ///   completes.)
+    /// - **LLM (`=`)**: refresh the list of
+    ///   earlier LLM queries only. The
+    ///   suggestion itself is requested by
+    ///   `llm_maybe_autocall` once typing
+    ///   pauses for `LLM_DEBOUNCE`.
     ///
     /// - **All other modes** (SESS,
     ///   DIR, GLOBAL, STATS,
@@ -4043,39 +4093,6 @@ impl App {
         if self.query.is_empty() {
             return;
         }
-        if self.is_llm_query() {
-            // The user typed (or
-            // backspaced)
-            // something in the
-            // LLM description.
-            // Force-fire the
-            // auto-call now
-            // rather than
-            // waiting for the
-            // 1s debounce.
-            //
-            // `llm_maybe_autocall`
-            // checks its own
-            // guards (client
-            // configured, not
-            // in-flight, has a
-            // description); the
-            // only thing we
-            // need to override
-            // is the debounce
-            // window. Setting
-            // the debounce to
-            // a value past
-            // `LLM_DEBOUNCE`
-            // makes the gate
-            // see "elapsed"
-            // and proceed.
-            self.llm_debounce_started = Some(
-                std::time::Instant::now() - LLM_DEBOUNCE - std::time::Duration::from_millis(50),
-            );
-            self.llm_maybe_autocall();
-            return;
-        }
         // Synchronous modes
         // (SESS, DIR, GLOBAL,
         // STATS, panes,
@@ -4100,6 +4117,16 @@ impl App {
         // gives the user
         // instant feedback.
         self.refresh();
+    }
+
+    /// Refresh after a deletion in the cases where the
+    /// `trigger_text_change_search` that follows doesn't: an empty
+    /// query and JIRA mode. Refreshing in both places would fetch
+    /// the rows twice per key.
+    fn refresh_unless_search_follows(&mut self) {
+        if self.query.is_empty() || self.is_jira_query() {
+            self.refresh();
+        }
     }
 
     /// Construct the virtual preview row used to display the
@@ -4137,7 +4164,9 @@ impl App {
         if self.llm_config.is_none() {
             if let Some(ref llm) = self.llm {
                 let result = match &request_type {
-                    LlmRequestType::Generate { .. } => llm.generate(&prompt),
+                    LlmRequestType::Generate { .. } | LlmRequestType::Preview { .. } => {
+                        llm.generate(&prompt)
+                    }
                     LlmRequestType::Describe { command } => llm.describe(command),
                     LlmRequestType::Correct { original_command } => llm.correct(original_command),
                     LlmRequestType::Question { question, context } => {
@@ -4175,12 +4204,15 @@ impl App {
         });
 
         self.llm_in_flight = true;
+        // Nobody asked for a preview, so don't announce it.
+        if !matches!(request_type, LlmRequestType::Preview { .. }) {
+            self.set_status_message("LLM request in progress…".to_string());
+        }
         self.llm_request = Some(LlmRequest {
             request_type,
             receiver: rx,
             cancelled,
         });
-        self.set_status_message("LLM request in progress…".to_string());
     }
 
     /// Drive the LLM auto-call debounce. Called from the
@@ -4203,9 +4235,10 @@ impl App {
     ///    screen).
     ///
     /// Returns immediately when the conditions aren't met.
-    /// The actual HTTP call is synchronous (matches the
-    /// existing `run_llm_query` semantics) but bounded by
-    /// the same 30s timeout the explicit-call path uses.
+    /// The HTTP call runs on a background thread; the run loop
+    /// hands its result to `show_llm_preview`. At most one
+    /// preview request runs at a time: if the description
+    /// changes meanwhile, the next one starts when it returns.
     fn llm_maybe_autocall(&mut self) {
         if !self.is_llm_query() {
             return;
@@ -4225,7 +4258,7 @@ impl App {
             return;
         }
         // Already firing; let the current call complete.
-        if self.llm_in_flight {
+        if self.llm_in_flight || self.llm_request.is_some() {
             return;
         }
         // Debounce window hasn't elapsed yet.
@@ -4241,37 +4274,25 @@ impl App {
         if self.llm_preview_description.as_deref() == Some(&description) {
             return;
         }
-        // All conditions met: arm the in-flight flag,
-        // capture the description for the response-check
-        // path, and fire the call. The debounce is left
-        // armed (not cleared) so a failed call doesn't
-        // immediately re-fire; the next keystroke will
-        // reset it.
-        self.llm_in_flight = true;
-        self.llm_debounce_started = Some(std::time::Instant::now());
-        let fired_description = description.clone();
-        let Some(llm) = self.llm.as_deref() else {
-            self.llm_in_flight = false;
+        // Disarm, so a failed call isn't repeated until the next
+        // edit arms the debounce again.
+        self.llm_debounce_started = None;
+        let prompt = crate::llm::build_prompt(&description);
+        self.spawn_llm_request(LlmRequestType::Preview { description }, prompt);
+    }
+
+    /// Show a finished automatic suggestion as the preview row.
+    /// Failures and results for a description the user has since
+    /// edited are dropped without a message.
+    fn show_llm_preview(
+        &mut self,
+        fired_description: String,
+        result: Result<String, crate::llm::LlmError>,
+    ) {
+        if !self.is_llm_query() || self.llm_pattern().trim() != fired_description {
             return;
-        };
-        let raw = match llm.generate(&fired_description) {
-            Ok(s) => s,
-            Err(_) => {
-                // Errors during auto-call are silent: the
-                // explicit Run path will show a status
-                // message if the user presses Enter. The
-                // auto-call is best-effort and shouldn't
-                // crowd the status bar on every typo.
-                self.llm_in_flight = false;
-                return;
-            }
-        };
-        let Some(command) = crate::llm::sanitize_command(&raw) else {
-            // LLM didn't produce a usable command. Same
-            // silent-on-auto-call policy as a transport
-            // error: the user will see feedback when they
-            // press Enter.
-            self.llm_in_flight = false;
+        }
+        let Some(command) = result.ok().and_then(|raw| crate::llm::sanitize_command(&raw)) else {
             return;
         };
         // Build the synthetic preview row. The id is a
@@ -4298,12 +4319,35 @@ impl App {
         };
         self.llm_preview = Some(preview);
         self.llm_preview_description = Some(fired_description);
-        self.llm_in_flight = false;
-        // Re-render so the preview appears in the list
-        // immediately. The next tick will see the
-        // preview-description matches the live description
-        // and skip the re-fire path.
+        // `run_llm_query` reuses the preview for a while from here.
+        self.llm_debounce_started = Some(std::time::Instant::now());
+        // The preview is inserted above the other rows. Someone who
+        // has moved to an older row meanwhile must stay on it.
+        let selected_id = match self.list_state.selected() {
+            Some(idx) if idx > 0 => self.merged_rows.get(idx).map(|row| row.id),
+            _ => None,
+        };
         self.refresh();
+        if let Some(idx) =
+            selected_id.and_then(|id| self.merged_rows.iter().position(|row| row.id == id))
+        {
+            self.list_state.select(Some(idx));
+            crate::tui::mode::ensure_selected_context(self);
+        }
+    }
+
+    /// Cancel the LLM request in flight, if any. Returns whether
+    /// there was one.
+    fn cancel_llm_request(&mut self) -> bool {
+        let Some(request) = self.llm_request.take() else {
+            return false;
+        };
+        request.cancelled.store(true, Ordering::Relaxed);
+        self.llm_in_flight = false;
+        // Otherwise the next tick would ask for the preview again.
+        self.llm_debounce_started = None;
+        self.set_status_message("LLM request cancelled".to_string());
+        true
     }
 
     /// Toggle between the active color scheme
@@ -4676,6 +4720,10 @@ struct QuestionView {
 enum LlmRequestType {
     /// A `=...` command generation request.
     Generate { description: String },
+    /// The automatic suggestion for a `=...` query, requested
+    /// when typing pauses. Shown as a preview row, never run or
+    /// stored, and its errors stay silent.
+    Preview { description: String },
     /// A `Ctrl-K` describe request.
     Describe { command: String },
     /// A `Ctrl-T` correct request.
@@ -4692,6 +4740,14 @@ enum LlmRequestType {
         question: String,
         context: Option<crate::llm::LastCommandContext>,
     },
+}
+
+/// A cached file preview, valid while the file's modification time
+/// and size stay the same.
+struct FileHead {
+    stamp: (Option<std::time::SystemTime>, u64),
+    /// `None` when the file has nothing to preview.
+    preview: Option<String>,
 }
 
 /// An in-flight LLM request. The receiver is polled by the
@@ -5183,7 +5239,7 @@ impl PrefixPicker {
                 prefix: Some(prefixes.worktree),
                 name: "worktree",
                 label: "Worktree",
-                description: "list git worktrees for the current repo; Enter stages `cd <path>`",
+                description: "switch git worktrees, most recently used first; Enter opens or reuses the session",
             },
             PrefixOption {
                 prefix: Some(prefixes.source),
@@ -5629,6 +5685,7 @@ impl App {
             worktree_create_flow: None,
             source_picker: None,
             source_job: None,
+            worktree_listing: None,
             todo_line_option: String::from("+$LINE"),
             notes_query_error: false,
             notes_date_filter: NotesDateFilter::All,
@@ -5663,8 +5720,7 @@ impl App {
             collapsed_pane_groups: std::collections::HashSet::new(),
             pane_cmdlines_request: None,
             live_panes_request: None,
-            panes_from_cache: None,
-            pending_live_panes: None,
+            pane_snapshot: None,
             cached_pane_cmdlines: std::collections::HashMap::new(),
             panes_visible: (0, usize::MAX),
             panes_snapshot_id: 0,
@@ -5760,6 +5816,7 @@ impl App {
             pending_jira_template_name: None,
             smart_open_file_commands,
             tags_source_cache: std::collections::HashMap::new(),
+            file_head_cache: std::collections::HashMap::new(),
             // Per-pane `last_touched` map.
             // Populated by the
             // `App::new` caller's
@@ -6065,11 +6122,10 @@ impl App {
         if self.is_zoxide_query() {
             crate::tui::mode::directories::ensure_multiplexer_snapshot(self);
         }
-        // Worktree mode (`;`) rows are the same story as Zoxide's,
-        // just above: plain directory rows that get the `T`-marked
-        // treatment too.
-        if self.is_worktree_query() {
-            crate::tui::mode::directories::ensure_multiplexer_snapshot(self);
+        // Worktree mode (`;`) keeps its listing only while it is active,
+        // so entering it again shows the current state.
+        if !self.is_worktree_query() {
+            self.worktree_listing = None;
         }
         // Same one-shot cache priming for the
         // `*`-prefix panes view: populate the
@@ -6177,149 +6233,72 @@ impl App {
         crate::tui::mode::ensure_selected_context(self);
     }
 
-    /// Set the initial list
-    /// selection after a
-    /// `refresh()`. The
-    /// historical behavior
-    /// is to select row 0
-    /// (the newest entry in
-    /// the history list). For
-    /// panes mode (`*`),
-    /// row 0 is a workspace
-    /// header — the user
-    /// just searched for an
-    /// agent name (`*claude`)
-    /// and landed on the
-    /// workspace header
-    /// instead of the actual
-    /// `claude` pane they
-    /// wanted. The fix:
-    /// scan `merged_rows` for
-    /// the first `pane` row
-    /// whose `command` (the
-    /// agent name / cmdline)
-    /// matches the active
-    /// query, and select
-    /// that. Falls back to
-    /// row 0 when no pane
-    /// matches (the query
-    /// matched only the
-    /// workspace label, or
-    /// the user typed `*`
-    /// alone to see the
-    /// full tree).
-    ///
-    /// Why "first matching
-    /// pane" rather than
-    /// "last-touched pane":
-    /// the user is searching
-    /// for a specific agent
-    /// or process name, and
-    /// they want THAT pane.
-    /// The within-group sort
-    /// already puts the
-    /// last-touched pane on
-    /// top of its group; if
-    /// the user searches for
-    /// a different agent, we
-    /// honor the search.
+    /// Prefer an actionable destination over a collapsible heading.
+    /// A pane search should still land directly on the matching child.
     fn select_initial_row(&mut self) {
-        let n = self.merged_rows.len();
-        if n == 0 {
-            self.list_state.select(None);
-            return;
+        let selected = if self.is_panes_query() {
+            // Search the header-first tree, then locate the same destination
+            // in the bottom-first list. An empty filter needs no search.
+            self.initial_pane_row()
+                .and_then(|target| {
+                    self.merged_rows.iter().position(|row| {
+                        row.id == target.id && row.source == target.source && row.mode == target.mode
+                    })
+                })
+                .or_else(|| self.merged_rows.iter().position(|r| !is_pane_group(r)))
+                .or_else(|| (!self.merged_rows.is_empty()).then_some(0))
+        } else {
+            (!self.merged_rows.is_empty()).then_some(0)
+        };
+        self.list_state.select(selected);
+    }
+
+    fn initial_pane_row(&self) -> Option<&HistoryRow> {
+        use crate::tui::mode::panes;
+        let query = self.panes_pattern().trim();
+        if query.is_empty() {
+            return None;
         }
-        if self.is_panes_query()
-            && !self.panes_pattern().trim().is_empty()
-        {
-            // Pane / session / host mode + non-empty query: find
-            // the specific child row that actually matches, not
-            // the group header it's shown under. The user
-            // explicitly asked for this ("when I search for
-            // `claude` I want the `claude` pane selected, not the
-            // workspace header").
-            //
-            // In Substring mode this is group-scope-aware, using
-            // the SAME mechanism `panes::fetch` uses to decide
-            // what's even visible (`panes::compute_groups` +
-            // `panes::classify_pattern_tokens`): a token that's a
-            // substring of a group's own header label (a live
-            // workspace name, "Directories", or "hosts") scopes the
-            // search to that group's children instead of needing to
-            // literally appear in the matched row's own text. E.g.
-            // "note claude" against a `NoteSearch` workspace scopes
-            // to that workspace via "note" and then looks for
-            // "claude" among its panes — without this, "claude"
-            // alone would find the pane fine, but "note claude"
-            // would fail to find ANY row satisfying both tokens (no
-            // pane's own text contains "note") and fall back to
-            // selecting the header. A scope-only query (e.g. just
-            // "note" or "dir", no remaining content token) selects
-            // the scoped group's header instead of an arbitrary
-            // child, since there's nothing left to pick one by.
-            //
-            // Fuzzy/Regex mode has no group-scoping (see
-            // `panes::fetch`'s own scope limitation), so it falls
-            // back to the plain `query_matches_text` check against
-            // each child row's own command text, unchanged from
-            // before this feature existed.
-            if self.match_algorithm == MatchAlgorithm::Substring {
-                let groups = crate::tui::mode::panes::compute_groups(&self.merged_rows);
-                let (content_tokens, scoped_group_idxs) =
-                    crate::tui::mode::panes::classify_pattern_tokens(
-                        self.panes_pattern().trim(),
-                        self.is_case_sensitive(),
-                        &groups,
-                    );
-                let case_sensitive = self.is_case_sensitive();
-                if !content_tokens.is_empty() {
-                    let search_ranges: Vec<(usize, usize)> = match &scoped_group_idxs {
-                        Some(idxs) => {
-                            let mut sorted: Vec<&usize> = idxs.iter().collect();
-                            sorted.sort();
-                            sorted
-                                .into_iter()
-                                .map(|&i| (groups[i].start, groups[i].end))
-                                .collect()
-                        }
-                        None => vec![(0, self.merged_rows.len())],
-                    };
-                    for (start, end) in search_ranges {
-                        if let Some(rel_idx) = self.merged_rows[start..end].iter().position(|r| {
-                            r.mode != "workspace"
-                                && crate::tui::mode::panes::row_matches_content_tokens(
-                                    r,
-                                    &content_tokens,
-                                    case_sensitive,
-                                )
-                        }) {
-                            self.list_state.select(Some(start + rel_idx));
-                            return;
-                        }
-                    }
-                } else if let Some(idxs) = &scoped_group_idxs {
-                    let mut sorted: Vec<&usize> = idxs.iter().collect();
-                    sorted.sort();
-                    if let Some(&&i) = sorted.first() {
-                        self.list_state.select(Some(groups[i].start));
-                        return;
-                    }
-                }
-            } else if let Some(idx) = self.merged_rows.iter().position(|r| {
+        let rows = &self.rows;
+        if self.match_algorithm != MatchAlgorithm::Substring {
+            return rows.iter().find(|r| {
                 matches!(r.mode.as_str(), "pane" | "session" | "host" | "directory")
                     && self.query_matches_text(&r.command)
-            }) {
-                self.list_state.select(Some(idx));
-                return;
-            }
+            });
         }
-        // Fallback: row 0
-        // (workspace header in
-        // panes mode when no
-        // pane matched, the
-        // newest history row in
-        // history mode, etc.).
-        self.list_state.select(Some(0));
+
+        let case_sensitive = self.is_case_sensitive();
+        if let Some(exact) = rows.iter().find(|r| {
+            matches!(r.mode.as_str(), "workspace" | "session" | "host")
+                && !is_pane_group(r)
+                && if case_sensitive { r.command == query } else { r.command.eq_ignore_ascii_case(query) }
+        }) {
+            return Some(exact);
+        }
+
+        // A scope alone selects its heading; with content, select the
+        // first matching child in a scoped group (e.g. `*note claude`).
+        let groups = panes::compute_groups(rows);
+        let (tokens, scoped) = panes::classify_pattern_tokens(query, case_sensitive, &groups);
+        let matches = |r: &&HistoryRow| {
+            r.mode != "workspace" && panes::row_matches_content_tokens(r, &tokens, case_sensitive)
+        };
+        if let Some(indices) = scoped {
+            for (i, group) in groups.iter().enumerate() {
+                if !indices.contains(&i) {
+                    continue;
+                }
+                if tokens.is_empty() {
+                    return Some(&rows[group.start]);
+                }
+                if let Some(row) = rows[group.start..group.end].iter().find(matches) {
+                    return Some(row);
+                }
+            }
+        } else if let Some(row) = rows.iter().find(matches) {
+            return Some(row);
+        }
+        None
     }
 
     /// Compute the merged view: primary list + labeled rows
@@ -6382,12 +6361,9 @@ impl App {
         // and collapses to a single
         // entry) but NOT for panes mode.
         // The Frequency sort is also
-        // not meaningful here — we keep
-        // the snapshot's natural
-        // (workspace-grouped, last-pane-bubbled)
-        // order.
+        // not meaningful here. Preserve the snapshot's priorities.
         if self.is_panes_query() {
-            return self.rows.clone();
+            return crate::tui::mode::panes::bottom_up_rows(&self.rows);
         }
         // Segments mode (`:`) rows come from `note_search`'s
         // `segments` table, not command history — "labeled"
@@ -6438,6 +6414,11 @@ impl App {
         // command (many processes legitimately share a name) and no
         // "labeled row" concept, same reasoning as Panes mode above.
         if self.is_processes_query() {
+            return self.rows.clone();
+        }
+        // Worktree mode (`;`) puts the previous worktree first and the
+        // current one last. Sorting by age would undo that.
+        if self.is_worktree_query() {
             return self.rows.clone();
         }
         // Pass mode (`)`) rows are password-store entries — each
@@ -7141,28 +7122,8 @@ impl App {
         if merged_len == 0 {
             return;
         }
-        // For the history list the data
-        // is stored newest-first and
-        // rendered bottom-to-top with
-        // bottom-alignment. Pressing Up
-        // (a positive delta) moves to a
-        // higher index = older timestamp
-        // = a row that renders ABOVE the
-        // cursor — so up visually moves
-        // up. For panes mode the list is
-        // rendered top-to-bottom with
-        // top-alignment (data index 0 =
-        // top of the list) — the
-        // history convention's "up =
-        // index +1" makes the cursor go
-        // DOWN visually. Flip the sign
-        // for panes mode so the cursor's
-        // up/down matches the displayed
-        // order. PageUp / PageDown are
-        // the same — they pass a larger
-        // delta but the visual direction
-        // contract is the same.
-        let delta = if self.is_panes_query() { -delta } else { delta };
+        // Every prefix renders data index zero at the bottom. Up and
+        // PageUp therefore move toward larger indices.
         let cur = self.list_state.selected().unwrap_or(0) as isize;
         let next = (cur + delta).clamp(0, merged_len as isize - 1) as usize;
         self.list_state.select(Some(next));
@@ -7332,6 +7293,11 @@ impl App {
             return;
         }
 
+        if let LlmRequestType::Preview { description } = request.request_type {
+            self.show_llm_preview(description, result);
+            return;
+        }
+
         let raw = match result {
             Ok(s) => s,
             Err(e) => {
@@ -7341,6 +7307,7 @@ impl App {
         };
 
         match request.request_type {
+            LlmRequestType::Preview { .. } => {} // handled above
             LlmRequestType::Generate { description } => {
                 let command = match crate::llm::sanitize_command(&raw) {
                     Some(c) => c,
@@ -7423,6 +7390,19 @@ impl App {
             && started.elapsed() < LLM_DEBOUNCE * 5
         {
             self.stage_llm_command(preview.output.clone(), description.to_string());
+            return;
+        }
+        // Step 2.6: a suggestion for this very description is
+        // already on its way. Run that one when it arrives rather
+        // than asking twice.
+        if let Some(request) = self.llm_request.as_mut()
+            && matches!(&request.request_type,
+                LlmRequestType::Preview { description: d } if d == description)
+        {
+            request.request_type = LlmRequestType::Generate {
+                description: description.to_string(),
+            };
+            self.set_status_message("LLM request in progress…".to_string());
             return;
         }
         // Step 3: spawn a background thread for the LLM call.
@@ -7685,11 +7665,7 @@ impl App {
             // for the in-process
             // search modes is "the
             // list lags my typing".
-            // For LLM mode this
-            // bypasses the 1s
-            // debounce; for
-            // synchronous modes it
-            // calls `refresh()`
+            // This calls `refresh()`
             // directly. (JIRA mode
             // bails inside
             // `trigger_text_change_search`
@@ -7853,7 +7829,7 @@ impl App {
                     self.on_query_mode_change(&old_query);
                 }
                 self.recompile_regex();
-                self.refresh();
+                self.refresh_unless_search_follows();
                 // Mirror of `push_char`: re-arm the LLM
                 // debounce (or clear preview state if we
                 // just backspaced out of LLM mode).
@@ -8268,7 +8244,7 @@ impl App {
             self.on_query_mode_change(&old_query);
         }
         self.recompile_regex();
-        self.refresh();
+        self.refresh_unless_search_follows();
         self.llm_touch();
         // Fire the per-mode search
         // immediately on the
@@ -8609,7 +8585,7 @@ impl App {
                     r.mode.as_str(),
                     "pane" | "workspace" | "session" | "process"
                 );
-                let text = if is_preview_only && !r.preview.is_empty() {
+                let text = if is_preview_only {
                     r.preview.clone()
                 } else {
                     r.output.clone()
@@ -11837,8 +11813,16 @@ impl App {
         // `# sessions` and
         // `# hosts` blocks
         // pick up the new
-        // entries.
+        // entries. Drop the pane
+        // snapshot too, so the
+        // rebuild reads the
+        // monitor cache and starts
+        // a fresh live fetch
+        // instead of reusing what
+        // `*` saw when it opened.
         self.session_panes.clear();
+        self.pane_snapshot = None;
+        self.live_panes_request = None;
         self.refresh();
         // Close the dialog.
         self.add_entry_dialog = None;
@@ -12055,6 +12039,7 @@ impl App {
         }
         match crate::tui::mode::worktree::remove_worktree(repo_root, path) {
             Ok(()) => {
+                self.worktree_listing = None;
                 self.refresh();
                 self.set_status_message(format!("removed worktree {path}"));
             }
@@ -12462,6 +12447,25 @@ fn prefix_selection_with_space(sel: String) -> String {
 /// the current `app.query`; the caller computes it once
 /// before taking the selection so the borrow of `app`
 /// is released by the time `app.selection.take()` runs.
+/// Whether the TUI should run the staged selection itself (`sh -c`)
+/// instead of printing it for a parent shell to `eval`.
+///
+/// Only a `*`-mode pick qualifies: its command is a multiplexer switch
+/// (`smarthistory rex focus-pane ...`, `tmux switch-client ...`) that
+/// does nothing until something runs it. Under the zsh widget stdout
+/// is captured by `$(...)` and the widget runs it; a bare
+/// `smarthistory --prefix '*'` typed at the prompt prints to the
+/// terminal, where nothing ever would. Edit picks (`Left`/`Right`)
+/// only prefill the line, so they are never run.
+fn runs_staged_command_itself(
+    mode_char: char,
+    prefixes: &crate::QueryPrefixes,
+    pick_mode: i32,
+    stdout_is_terminal: bool,
+) -> bool {
+    stdout_is_terminal && pick_mode == exit_code::RUN && mode_char == prefixes.panes
+}
+
 fn maybe_prefix_selection_with_space(sel: String, mode_char: char) -> String {
     if mode_char == MODE_NONE {
         sel
@@ -12682,7 +12686,7 @@ pub fn run_tui_to_stdout(
     // roots against. Defaults to `current_dir()` when `None`. Unused
     // when `lock_process_picker` is set (no filesystem walk).
     root: Option<std::path::PathBuf>,
-) -> Result<Option<(String, i32)>> {
+) -> Result<Option<(String, i32, bool)>> {
     let mode = Mode::parse(&initial_mode).ok_or_else(|| {
         anyhow::anyhow!(
             "unknown TUI mode {:?}; expected one of SESS, SESSION, DIR, DIRECTORY, GLOBAL",
@@ -13146,7 +13150,13 @@ pub fn run_tui_to_stdout(
         } else {
             maybe_prefix_selection_with_space(sel, mode_char)
         };
-        Some((sel, pm))
+        let run_here = runs_staged_command_itself(
+            mode_char,
+            &app.query_prefixes,
+            pm,
+            std::io::IsTerminal::is_terminal(&std::io::stdout()),
+        );
+        Some((sel, pm, run_here))
     } else {
         None
     };
@@ -13619,6 +13629,7 @@ fn run_loop(
         app.process_pane_cmdlines();
         app.process_live_panes();
         app.process_pane_previews();
+        app.process_worktree_listing();
         if app.process_source_job() {
             return Ok(());
         }
@@ -13729,11 +13740,7 @@ fn run_loop(
             && let Some(action) = action_for_key(&app.bindings, &key, crate::tui::mode::active_mode(app))
             && matches!(action, Action::Cancel)
         {
-            if let Some(request) = app.llm_request.take() {
-                request.cancelled.store(true, Ordering::Relaxed);
-            }
-            app.llm_in_flight = false;
-            app.set_status_message("LLM request cancelled".to_string());
+            app.cancel_llm_request();
             continue;
         }
 
@@ -14488,21 +14495,20 @@ fn panes_number_jump(app: &App, key: &KeyEvent) -> Option<Option<usize>> {
     Some(panes_jump_targets(app.merged_rows(), first, end).get(k).copied())
 }
 
-/// The rows that get a number key in `*` mode: the first ten rows of
-/// the visible window `first..end`, skipping the `Sessions` group
-/// heading (it has nothing to switch to). Position `k` in the result
+/// The rows that get a number key in `*` mode: the first ten destinations
+/// in the visible window `first..end`, skipping collapsible headings.
+/// Position `k` in the result
 /// is digit `k + 1` (`0` for the tenth).
 pub(crate) fn panes_jump_targets(rows: &[HistoryRow], first: usize, end: usize) -> Vec<usize> {
     (first..end.min(rows.len()))
-        .filter(|&i| !is_sessions_heading(&rows[i]))
+        .filter(|&i| !is_pane_group(&rows[i]))
         .take(10)
         .collect()
 }
 
-/// The `Sessions` group heading above the live tmux sessions / herdr
-/// workspaces (see `insert_sessions_group_header`).
-fn is_sessions_heading(row: &HistoryRow) -> bool {
-    row.mode == "workspace" && row.source == "workspace-group"
+/// Section headings toggle visibility. A live workspace switches sessions.
+fn is_pane_group(row: &HistoryRow) -> bool {
+    row.mode == "workspace" && row.source != "workspace"
 }
 
 /// Execute a single `Action`. Returns `true` when the action
@@ -14514,10 +14520,7 @@ fn dispatch_action(app: &mut App, action: Action) -> bool {
         Action::Cancel => {
             // If an LLM request is in flight, cancel it without
             // leaving the TUI.
-            if let Some(request) = app.llm_request.take() {
-                request.cancelled.store(true, Ordering::Relaxed);
-                app.llm_in_flight = false;
-                app.set_status_message("LLM request cancelled".to_string());
+            if app.cancel_llm_request() {
                 return false;
             }
             // Same for every other debounced background search

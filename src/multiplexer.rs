@@ -82,6 +82,39 @@ use crate::tui::herdr_snapshot_debug_log;
 
 pub mod rex;
 
+/// A full live snapshot, or the result of one independent Rex server
+/// probe. A slow host must not hold back the rest of the picker.
+pub(crate) enum PaneUpdate {
+    Snapshot(Vec<CurrentPaneInfo>),
+    RexHost { host: Option<String>, panes: Vec<CurrentPaneInfo> },
+}
+
+impl PaneUpdate {
+    pub(crate) fn apply(self, rows: &mut Vec<CurrentPaneInfo>) -> bool {
+        match self {
+            Self::Snapshot(next) => {
+                if *rows == next {
+                    return false;
+                }
+                *rows = next;
+            }
+            Self::RexHost { host, panes } => {
+                let on_host = |p: &CurrentPaneInfo| rex::split_target(&p.pane_id).0 == host.as_deref();
+                if rows.iter().filter(|p| on_host(p)).eq(&panes) {
+                    return false;
+                }
+                rows.retain(|p| !on_host(p));
+                if host.is_none() {
+                    rows.splice(..0, panes);
+                } else {
+                    rows.extend(panes);
+                }
+            }
+        }
+        true
+    }
+}
+
 /// Which multiplexer the TUI should
 /// target for directory switching.
 ///
@@ -490,6 +523,18 @@ pub trait MultiplexerBackend: Send + Sync {
     ///   `agent focus` takes only agent rows.)
     fn focus_pane(&self, pane_id: &str, tab_id: &str) -> Option<String>;
 
+    /// [`Self::focus_pane`] with the id of the session the pane lives
+    /// in, when the caller knows it. Rex uses it to skip searching for
+    /// the block; the other backends ignore it.
+    fn focus_pane_in(
+        &self,
+        pane_id: &str,
+        _session_id: Option<&str>,
+        tab_id: &str,
+    ) -> Option<String> {
+        self.focus_pane(pane_id, tab_id)
+    }
+
     /// Stage a command that, when
     /// the parent shell runs it,
     /// creates a fresh context
@@ -504,6 +549,15 @@ pub trait MultiplexerBackend: Send + Sync {
     /// `None` means the list could not be read, which callers must not
     /// treat as "no sessions".
     fn list_sessions(&self) -> Option<Vec<MuxSession>> {
+        None
+    }
+
+    /// Stage a command that creates a new session labelled `label`
+    /// in `dir`, types each of `lines` (each followed by Enter) into
+    /// its first terminal, and shows it. Used to open a configured
+    /// host's `ssh` connection. `None` when the backend has no such
+    /// one-shot form; the caller then builds its own command.
+    fn create_running_command(&self, _dir: &Path, _label: &str, _lines: &[&str]) -> Option<String> {
         None
     }
 
@@ -528,6 +582,14 @@ pub trait MultiplexerBackend: Send + Sync {
     /// placeholder. Best-effort: a failure (`None`) is
     /// rendered as a placeholder, not an error.
     fn read_pane(&self, pane_id: &str, lines: usize) -> Option<String>;
+
+    /// [`Self::read_pane`] with the id of the session the pane lives
+    /// in, when the caller knows it (the `*` view's snapshot does).
+    /// Rex uses it to read the block without searching every session
+    /// for it; the other backends address panes globally and ignore it.
+    fn read_pane_in(&self, pane_id: &str, _session_id: Option<&str>, lines: usize) -> Option<String> {
+        self.read_pane(pane_id, lines)
+    }
 
     /// Backend name for status
     /// messages and the help
@@ -693,6 +755,12 @@ pub struct CurrentPaneInfo {
     /// the foreground program reports; tmux: never set.
     #[serde(default)]
     pub agent_waiting: bool,
+    /// The pane its session shows when switched to: the focused pane
+    /// of the active window. The `*` view previews this one on the
+    /// session's row. Rex and herdr set it; without it (tmux, or an
+    /// unfocused herdr workspace) the first listed pane stands in.
+    #[serde(default)]
+    pub active: bool,
 }
 
 /// Whether a herdr `agent_status` / Rex `program_status` state means
@@ -953,6 +1021,7 @@ fn tmux_list_panes_parse(stdout: &[u8], current_pane: &str) -> Vec<CurrentPaneIn
             current_command,
             is_last,
             agent_waiting: false,
+            active: false,
         });
     }
     out
@@ -1060,7 +1129,7 @@ fn tmux_run(args: &[&str]) -> Option<Vec<u8>> {
 /// Run `program args...`, collecting stdout, killing it after
 /// `timeout_ms`. `None` on spawn failure or timeout. Shared by the
 /// tmux and Rex backends.
-fn run_bounded(program: &str, args: &[&str], timeout_ms: u64) -> Option<Vec<u8>> {
+pub(crate) fn run_bounded(program: &str, args: &[&str], timeout_ms: u64) -> Option<Vec<u8>> {
     run_bounded_without(program, args, timeout_ms, &[])
 }
 
@@ -1126,8 +1195,7 @@ fn run_bounded_without(
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    let _ = child.wait();
-    Some(buf)
+    child.wait().ok()?.success().then_some(buf)
 }
 
 impl MultiplexerBackend for TmuxBackend {
@@ -1501,6 +1569,8 @@ fn herdr_run_json(args: &[&str]) -> Option<serde_json::Value> {
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 struct HerdrPaneRecord {
+    /// herdr's own focus flag for the pane.
+    focused: bool,
     pane_id: String,
     workspace_id: String,
     /// The pane's tab id
@@ -2220,6 +2290,7 @@ fn parse_herdr_pane_list(json: &serde_json::Value) -> Vec<HerdrPaneRecord> {
             cwd: effective_cwd,
             agent,
             agent_waiting,
+            focused: p.get("focused").and_then(|v| v.as_bool()).unwrap_or(false),
         });
     }
     out
@@ -2485,6 +2556,7 @@ impl MultiplexerBackend for HerdrBackend {
                     // `panes_for_caller`.
                     is_last: false,
                     agent_waiting: r.agent_waiting,
+                    active: r.focused,
                 }
             })
             .collect()

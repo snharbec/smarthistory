@@ -241,7 +241,8 @@ so this is additionally useful even outside smarthistory's own capture.
 Read once per shell session (not per command — no per-command subprocess
 cost). When `off`, or in any session that hasn't re-sourced `init.zsh` since
 upgrading, output capture silently falls back to the previous text-heuristic
-behavior — nothing else changes.
+behavior. With `off`, the prompt also waits for the capture, which could
+otherwise pick up the next prompt.
 
 ```ini
 shellintegration.osc133=on    # default
@@ -1248,7 +1249,7 @@ are silently ignored.
 | `prefix.zoxide`      | zoxide directories          | `~`     | directories from the local `zoxide` database, highest frecency score first; selecting one creates a new tmux session / herdr workspace there (requires the `zoxide` binary on `$PATH`) |
 | `prefix.processes`   | running processes           | `%`     | list every OS process (macOS + Linux, all users); selecting one opens a confirm dialog to send it a signal (SIGTERM by default, Tab/Shift-Tab cycles SIGKILL/SIGHUP/SIGINT)            |
 | `prefix.project`     | project picker              | `.`     | lists `type: project` notes for time tracking; selecting one sets the current project                                                                                                  |
-| `prefix.worktree`    | git worktrees                | `;`     | lists `git worktree` checkouts for the current repo; selecting one creates a new tmux session / herdr workspace there (requires being inside a git repo)                              |
+| `prefix.worktree`    | git worktrees                | `;`     | switches between the current repo's `git worktree` checkouts, most recently visited first; outside a repo, those of recently used repos |
 | `prefix.source`      | source directories           | `\|`    | visited directories containing `.git` or `build.xml`; selecting one offers its worktrees, then opens a tmux session / herdr workspace there                                            |
 | `prefix.meta`        | meta-prefix (mode picker)   | `'`     | not a search mode itself — type a partial mode name then Tab to expand/activate; see below                                                                                             |
 
@@ -1324,7 +1325,8 @@ export SMARTHISTORY_MULTIPLEXER=herdr
 With `multiplexer=rex`, also list the sessions of your other Rex hosts (the
 ones `rex hosts` shows) in the `*` panes view. `all` takes every host; a list
 such as `lphar,PROXMOX` takes only those labels. Remote sessions appear as
-`host:label`, and selecting one of their panes shows it in your Rex app. See
+`[host] label` alongside `[local]` sessions. Select a session or pane to
+show it in your Rex app. See
 [docs/multiplexer.md](multiplexer.md#remote-hosts).
 
 ```ini

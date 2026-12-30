@@ -198,7 +198,7 @@ pub(crate) fn write_focus(dir: &Path, history: &FocusHistory) -> std::io::Result
 /// Which multiplexer `last-session` acts on: the one this shell is
 /// running inside (herdr first, same precedence as
 /// `current_session_name`), else the configured one.
-fn detect_kind(configured: MultiplexerKind) -> MultiplexerKind {
+pub(crate) fn detect_kind(configured: MultiplexerKind) -> MultiplexerKind {
     let set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
     if set("HERDR_PANE_ID") || set("HERDR_SOCKET_PATH") {
         MultiplexerKind::Herdr

@@ -50,10 +50,28 @@ export SMART_HISTORY_SESSION="{session_id}"
 #    precmd time (`history 1`) and deduped against the last-seen
 #    entry — the same technique bash-preexec itself uses.
 _smarthistory_cmd_ran=0
+# The trap may already be in use (by a debugger, a terminal's shell
+# integration, ...), so put ours in front of it. The function hands the
+# previous command's `$?` on to it. It isn't used without an existing
+# trap, because with `extdebug` a non-zero status skips the command.
 _smarthistory_debug_trap() {
+    local status=$?
     _smarthistory_cmd_ran=1
+    return $status
 }
-trap '_smarthistory_debug_trap' DEBUG
+_smarthistory_user_trap=$(trap -p DEBUG)
+case "$_smarthistory_user_trap" in
+    *_smarthistory_*) ;; # this script was loaded before
+    "trap -- "*)
+        # `trap -p` prints `trap -- '<quoted command>' DEBUG`.
+        _smarthistory_user_trap=${_smarthistory_user_trap#trap -- }
+        eval "_smarthistory_user_trap=${_smarthistory_user_trap% DEBUG}"
+        trap "_smarthistory_debug_trap
+$_smarthistory_user_trap" DEBUG
+        ;;
+    *) trap '_smarthistory_cmd_ran=1' DEBUG ;;
+esac
+unset _smarthistory_user_trap
 
 _smarthistory_last_history_line=""
 _smarthistory_last_cmd=""
@@ -163,7 +181,12 @@ if [ -n "$BASH_VERSINFO" ] && [ "${BASH_VERSINFO[0]}" -ge 4 ] 2>/dev/null; then
     bind -x '"\C-r": _smarthistory_select'
 
     # ---- Up/Down history-walk ----
-    _smarthistory_matches=""
+    # Same cache as in src/init.zsh: the newest matches first, and the
+    # rest only when the walk gets there.
+    _smarthistory_first_page=200
+    _smarthistory_lines=()
+    _smarthistory_partial=0
+    _smarthistory_prefix=""
     _smarthistory_index=0
     _smarthistory_query_key=""
     _smarthistory_last_match=""
@@ -174,10 +197,43 @@ if [ -n "$BASH_VERSINFO" ] && [ "${BASH_VERSINFO[0]}" -ge 4 ] 2>/dev/null; then
     esac
 
     _smarthistory_reset_state() {
-        _smarthistory_matches=""
+        _smarthistory_lines=()
+        _smarthistory_partial=0
         _smarthistory_index=0
         _smarthistory_query_key=""
         _smarthistory_last_match=""
+    }
+
+    # Fetch the newest `$2` matches (0: all) for the prefix `$1` into
+    # `_smarthistory_fetched`.
+    _smarthistory_fetch_matches() {
+        local args=("$1" --limit "$2" --no-highlight)
+        case "$_smarthistory_mode" in
+            sess) args+=(--session) ;;
+            dir) args+=(--directory "$PWD") ;;
+            global) ;;
+        esac
+        mapfile -t _smarthistory_fetched < <(smarthistory search "${args[@]}" 2>/dev/null)
+    }
+
+    _smarthistory_load_older() {
+        local n=${#_smarthistory_lines[@]}
+        if [ "$_smarthistory_partial" = "0" ] || [ "$_smarthistory_index" -lt "$n" ]; then
+            return
+        fi
+        _smarthistory_partial=0
+        _smarthistory_fetch_matches "$_smarthistory_prefix" 0
+        # Other shells may have added commands at the top since.
+        # Continue after the entry that was last, wherever it is now.
+        local last=${_smarthistory_lines[n - 1]} at=$n i
+        for ((i = n - 1; i < ${#_smarthistory_fetched[@]}; i++)); do
+            if [ "${_smarthistory_fetched[i]}" = "$last" ]; then
+                at=$((i + 1))
+                break
+            fi
+        done
+        _smarthistory_lines+=("${_smarthistory_fetched[@]:at}")
+        unset _smarthistory_fetched
     }
 
     _smarthistory_prime_cache() {
@@ -189,13 +245,14 @@ if [ -n "$BASH_VERSINFO" ] && [ "${BASH_VERSINFO[0]}" -ge 4 ] 2>/dev/null; then
         if [ "$query_key" = "$_smarthistory_query_key" ]; then
             return
         fi
-        local args=("$lbuffer" --limit 0 --no-highlight)
-        case "$_smarthistory_mode" in
-            sess) args+=(--session) ;;
-            dir) args+=(--directory "$PWD") ;;
-            global) ;;
-        esac
-        _smarthistory_matches=$(smarthistory search "${args[@]}" 2>/dev/null)
+        _smarthistory_prefix=$lbuffer
+        _smarthistory_fetch_matches "$lbuffer" "$_smarthistory_first_page"
+        _smarthistory_lines=("${_smarthistory_fetched[@]}")
+        unset _smarthistory_fetched
+        _smarthistory_partial=0
+        if [ "${#_smarthistory_lines[@]}" -ge "$_smarthistory_first_page" ]; then
+            _smarthistory_partial=1
+        fi
         _smarthistory_index=0
         _smarthistory_query_key="$query_key"
         _smarthistory_last_match=""
@@ -209,17 +266,16 @@ if [ -n "$BASH_VERSINFO" ] && [ "${BASH_VERSINFO[0]}" -ge 4 ] 2>/dev/null; then
     # `[index]`, since bash arrays are 0-based.
     _smarthistory_up_history() {
         _smarthistory_prime_cache
-        local -a lines
-        mapfile -t lines <<<"$_smarthistory_matches"
-        local n=${#lines[@]}
-        if [ "$n" -eq 0 ] || { [ "$n" -eq 1 ] && [ -z "${lines[0]}" ]; }; then
+        _smarthistory_load_older
+        local n=${#_smarthistory_lines[@]}
+        if [ "$n" -eq 0 ]; then
             return
         fi
         if [ "$_smarthistory_index" -ge "$n" ]; then
             return
         fi
         _smarthistory_index=$((_smarthistory_index + 1))
-        local raw_match=${lines[$((_smarthistory_index - 1))]}
+        local raw_match=${_smarthistory_lines[$((_smarthistory_index - 1))]}
         local match
         match=$(_smarthistory_unescape "$raw_match")
         READLINE_LINE="$match"
@@ -229,10 +285,9 @@ if [ -n "$BASH_VERSINFO" ] && [ "${BASH_VERSINFO[0]}" -ge 4 ] 2>/dev/null; then
 
     _smarthistory_down_history() {
         _smarthistory_prime_cache
-        local -a lines
-        mapfile -t lines <<<"$_smarthistory_matches"
-        local n=${#lines[@]}
-        if [ "$n" -eq 0 ] || { [ "$n" -eq 1 ] && [ -z "${lines[0]}" ]; }; then
+        _smarthistory_load_older
+        local n=${#_smarthistory_lines[@]}
+        if [ "$n" -eq 0 ]; then
             return
         fi
         if [ "$_smarthistory_index" -le 0 ]; then
@@ -253,7 +308,7 @@ if [ -n "$BASH_VERSINFO" ] && [ "${BASH_VERSINFO[0]}" -ge 4 ] 2>/dev/null; then
         # wrong (last) element.
         local raw_match=""
         if [ "$_smarthistory_index" -gt 0 ]; then
-            raw_match=${lines[$((_smarthistory_index - 1))]}
+            raw_match=${_smarthistory_lines[$((_smarthistory_index - 1))]}
         fi
         local match
         match=$(_smarthistory_unescape "$raw_match")

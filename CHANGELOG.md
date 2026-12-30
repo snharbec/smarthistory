@@ -4,8 +4,103 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Changed
+
+- Rex: switching to a pane or session on another host is faster. It opened up to
+  four ssh connections in sequence and took a snapshot of the whole host; now one
+  script does everything over one connection.
+- Rex: a switch refused because the person is typing is retried sooner, after
+  0.1 s instead of 0.3 s.
+- `=` mode: the automatic suggestion is requested in the background, once typing
+  pauses for a second. It used to be requested on every key, and the TUI froze
+  until each answer arrived.
+- `/`, `@` and `!` previews: only the start of the selected file is read, and it
+  is highlighted once instead of before every frame. Selecting a large binary
+  file no longer reads all of it ten times a second.
+- Deleting characters no longer runs the search twice in prefix modes.
+- `Up` / `Down` (zsh and bash) load the newest 200 matches first and the rest only
+  when you get there, so the first press no longer slows down with a long history.
+- `Ctrl-S`, `dropdown.predict` and `smarthistory next` look up the successors of
+  the last command instead of going through the whole history.
+- `@` mode reads only the selected note, not every match on every key.
+- zsh: the prompt no longer waits for the last command to be recorded. The shell
+  server does it in the background, and the next history lookup or command waits
+  for it if needed. With `shellintegration.osc133=off`, output capture still runs
+  before the prompt.
+- tmux output capture searches the last 16 MiB of the pane's log instead of all
+  of it, and waits at most 0.2 s (was 0.5 s, longer on big logs) when the command
+  isn't there.
+
+### Added
+
+- `;` (worktree) mode is now a quick switcher:
+  - Worktrees are ordered by last visit, with the current one after the others,
+    so `;` + `Enter` jumps back to the previous worktree.
+  - Rows show uncommitted changes, unpushed and missing commits, waiting agents
+    and the current worktree. These are read in the background.
+  - Typing part of a branch that has no worktree offers a `+` row. `Enter`
+    creates the worktree and opens it.
+  - Outside a git repository, the worktrees of the ten most recently used
+    repositories are listed.
+- `smarthistory last-worktree [--dir DIR] [--print]` switches to the previously
+  visited worktree of the same repository. Run it twice to toggle.
+
 ### Fixed
 
+- zsh: when the shell server hangs, the dropdown gives up after 1 s and stays off
+  for 30 s. It used to block every key for 10 s.
+- zsh: opening a shell no longer takes a second longer when the shell server can't
+  start.
+- zsh: `Up` with no match erased the line instead of saying so.
+- bash: `init bash` replaced an existing `DEBUG` trap. It now runs both.
+- tmux output capture stored nothing once the pane's log contained invalid UTF-8.
+- Output capture gives up after 1.5 s when `herdr` doesn't answer. It used to wait
+  without a limit.
+- Rex: jumping to a pane on a slow host could fail with "rex block … not found",
+  because looking it up gave up after 2 s.
+- `;` and `*`: opening a worktree whose pane had changed into a subdirectory
+  created a second session. The running pane or session is now reused, and a
+  name already taken by another directory gets a `-2` suffix.
+- Worktrees whose directory is gone are dimmed in `;`, where `Enter` explains
+  how to clean them up, and left out of `*` and the `|` picker.
+- `*` view: adding a session or host through the add-entry dialog kept showing
+  the pane list from when `*` opened. The reload now drops that snapshot and
+  fetches the panes again.
+- Rex: a `*` preview searched every session for its block, two RPCs per
+  session, so on a remote host with many sessions it could exceed
+  `REX_PROBE_TIMEOUT_MS` and show "No output captured". It now asks the
+  block's own session first and only searches the rest if the block moved.
+- `*` view: a running session's row had no preview ("No output captured"). It
+  now previews the pane you land on when you switch to it. Pane and session
+  previews start at the newest lines instead of 50 lines back.
+- Rex: moving through the `*` view's previews made `smarthistory last-session`
+  jump to the last previewed session, because `rex capture` records a
+  focus-history entry. Previews now use reads that record nothing.
+- Rex: connecting to a configured host with no session open yet staged
+  `tmux new-session …`. It now runs `smarthistory rex new LABEL ~ --send
+  'ssh …' [--send EXEC]`: a new Rex session whose shell gets the `ssh` command
+  (and the host's `exec`) typed in, then shown.
+- Rex: typing a command into another session's terminal (a host's `exec`, the
+  `.command` hook) used `rex send -b BLOCK`, which only finds blocks in the
+  caller's session. The new `smarthistory rex send BLOCK TEXT` looks up the
+  block's session first.
+- Rex: picking a row in the `*` view (e.g. from the `C-b t` popup) often did
+  not switch sessions. The Rex app refuses client actions while the person is
+  typing ("The person is typing; try again after a pause"), and the Enter that
+  picks the row counts as typing, so `session.select` sent right after it was
+  refused and the popup closed silently. smarthistory now retries that refusal
+  for up to ~4.5 s; other errors still fail at once.
+- Rex: picking a configured session (the `*` view's *Directories* group) or a
+  host whose session was already open did nothing. The "already open" branch
+  only knew herdr and staged `tmux select-pane … && tmux switch-client …` for
+  everything else, which fails silently under Rex. It now focuses through the
+  backend (`smarthistory rex focus-pane …`); tmux gets the same command as
+  before.
+- `smarthistory --prefix '*'` typed at the prompt never switched sessions: the
+  TUI printed the staged switch command (`smarthistory rex focus-pane …`) for a
+  parent shell to `eval`, and with no shell widget around nothing ran it. A
+  `*`-mode pick now runs its command itself when stdout is a terminal; under
+  the zsh widget (stdout captured) it still prints as before.
 - `smarthistory last-session` on Rex jumped to the *last session in
   `session.list` order* instead of the one you were in before. The `*` view's
   snapshot polled every session with `session.view`, and the Rex server records
@@ -210,6 +305,11 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- `*` view: now a session picker. Each running session takes one row, and every
+  destination says **Switch** or **Create**. Press `F7` or search to see the
+  individual panes. The first destination is at the bottom, as in other modes.
+- Rex: the `*` view shows each host's sessions as soon as that host answers,
+  without moving the selection. Sessions are marked `[local]` or `[host]`.
 - `import` no longer moves a command back in time: when a command is already
   in the database, the newer of the two timestamps wins, and the exit code
   only changes with it. Importing the same file twice, or two files in either

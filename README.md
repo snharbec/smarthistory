@@ -211,6 +211,7 @@ smarthistory init  zsh                  # emit the zsh init snippet
 smarthistory completions zsh            # emit a zsh tab-completion script for this CLI (bash/fish/powershell/elvish too)
 smarthistory pane-exec                  # reconnect the current tmux/herdr session (see below)
 smarthistory last-session [--print]     # switch back to the previous tmux session / herdr workspace
+smarthistory last-worktree [--dir D] [--print]  # switch back to the previously visited git worktree
 smarthistory create-note [--title T] [--content C]  # open the create-note dialog directly (see below)
 smarthistory config get <key>          # print a resolved config value
 smarthistory config list               # print all config values
@@ -386,7 +387,7 @@ configurable via `prefix.<mode>=<char>`.
 | Zoxide      | `~`    | List directories from the local `zoxide` database (highest frecency score first). Selecting one creates a new tmux session / herdr workspace there — same staging as an unmarked Directories-mode row, including the `T`-marked "jump to an already-active pane" behavior. Requires the `zoxide` binary on `$PATH`.                                                                                            |
 | Processes   | `%`    | List every running OS process (macOS + Linux, all users). Selecting one opens a confirm dialog to send it a signal — SIGTERM by default, `Tab`/`Shift-Tab` cycles SIGKILL/SIGHUP/SIGINT. The preview pane shows the process's cwd, executable path, and full environment.                                                                                                                                      |
 | Project     | `.`    | List `type: project` notes for time tracking. Selecting one runs `smarthistory project select <slug>`, setting the current project. See [Time tracking](#time-tracking) below.                                                                                                                                                                                                                                 |
-| Worktree    | `;`    | List `git worktree` checkouts for the repo containing the current directory. Selecting one creates a new tmux session / herdr workspace there — same staging as an unmarked Directories-mode row. Requires being inside a git repo.                                                                                                                                                                            |
+| Worktree    | `;`    | Switch between the `git worktree` checkouts of the current repo, most recently visited first, so `;` + `Enter` goes back to the previous one. Reuses the worktree's running session or creates one. A matching branch without a worktree gets a `+` row that creates it. Outside a repo, lists the worktrees of recently used repos. |
 | Source      | `\|`   | Search visited directories containing `.git` or `build.xml`. Selecting a git source with several worktrees offers a picker. The choice opens in a new tmux session / herdr workspace named after the directory, or reuses one already rooted there. |
 
 **Detailed per-mode reference**: every mode has a long-form page in

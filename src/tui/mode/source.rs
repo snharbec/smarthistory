@@ -31,6 +31,8 @@ pub(crate) enum SourceJobResult {
     Worktrees(Result<Vec<WorktreeEntry>, String>),
     /// The shell command that opens the session.
     Opened(Result<String, String>),
+    /// The same for a worktree row; `dir` is the worktree.
+    WorktreeOpened { dir: String, command: Result<String, String> },
 }
 
 pub(crate) fn matches(app: &App) -> bool {
@@ -81,14 +83,21 @@ pub(crate) fn fetch(app: &mut App) -> Result<Vec<HistoryRow>> {
     Ok(rows)
 }
 
-/// `git worktree list --porcelain` with a deadline. A child stuck on a
-/// dead mount is killed and reaped on a detached thread, because even
-/// `wait()` can block on uninterruptible I/O.
-fn worktrees_for(repo: &str) -> Result<Vec<WorktreeEntry>, String> {
+/// The worktrees of the repository at `repo`.
+pub(crate) fn worktrees_for(repo: &str) -> Result<Vec<WorktreeEntry>, String> {
+    let bytes = git_output(repo, &["worktree", "list", "--porcelain"])?;
+    parse_worktree_list_bytes(&bytes).map_err(|()| "a worktree path is not valid UTF-8".to_string())
+}
+
+/// Run a read-only `git` command in `repo` with a deadline. A child
+/// stuck on a dead mount is killed and reaped on a detached thread,
+/// because even `wait()` can block on uninterruptible I/O.
+pub(crate) fn git_output(repo: &str, args: &[&str]) -> Result<Vec<u8>, String> {
+    let what = args.iter().take_while(|a| !a.starts_with('-')).copied().collect::<Vec<_>>().join(" ");
     let mut child = Command::new("git")
         .arg("-C")
         .arg(repo)
-        .args(["worktree", "list", "--porcelain"])
+        .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -112,18 +121,15 @@ fn worktrees_for(repo: &str) -> Result<Vec<WorktreeEntry>, String> {
             Ok(None) => {
                 let _ = child.kill();
                 std::thread::spawn(move || child.wait());
-                return Err(format!("git timed out listing worktrees: {repo}"));
+                return Err(format!("git {what} timed out: {repo}"));
             }
             Err(e) => return Err(format!("could not wait for git: {e}")),
         }
     };
     if !status.success() {
-        return Err(format!("git could not list worktrees: {repo}"));
+        return Err(format!("git {what} failed: {repo}"));
     }
-    let bytes = rx
-        .recv_timeout(Duration::from_secs(1))
-        .map_err(|_| "could not read git output".to_string())?;
-    parse_worktree_list_bytes(&bytes).map_err(|()| "a worktree path is not valid UTF-8".to_string())
+    rx.recv_timeout(Duration::from_secs(1)).map_err(|_| "could not read git output".to_string())
 }
 
 /// `is_dir` with a deadline, for paths that may sit on a dead mount.
@@ -136,16 +142,28 @@ fn is_dir_bounded(dir: &str) -> Option<bool> {
     rx.recv_timeout(STAT_TIMEOUT).ok()
 }
 
+/// An error unless `dir` is a directory that answers in time.
+pub(crate) fn ensure_directory(dir: &str) -> Result<(), String> {
+    match is_dir_bounded(dir) {
+        Some(true) => Ok(()),
+        Some(false) => Err(format!("no longer exists: {dir}")),
+        None => Err(format!("not responding: {dir}")),
+    }
+}
+
+fn open_command(backend: &dyn MultiplexerBackend, dir: &str) -> Result<String, String> {
+    ensure_directory(dir)?;
+    session_command(backend, dir).map(|(command, _)| command)
+}
+
 /// Build the command that opens `dir`, reusing a session already rooted
-/// there. An unavailable session list is an error rather than "no
+/// there. Also returns the new session's name when it creates one. An unavailable session list is an error rather than "no
 /// sessions": creating blindly could collide with an existing name, and
 /// tmux would then switch to that unrelated session.
-fn open_command(backend: &dyn MultiplexerBackend, dir: &str) -> Result<String, String> {
-    match is_dir_bounded(dir) {
-        Some(true) => {}
-        Some(false) => return Err(format!("no longer exists: {dir}")),
-        None => return Err(format!("not responding: {dir}")),
-    }
+pub(crate) fn session_command(
+    backend: &dyn MultiplexerBackend,
+    dir: &str,
+) -> Result<(String, Option<String>), String> {
     let mut sessions = backend
         .list_sessions()
         .ok_or_else(|| format!("could not list {} sessions", backend.name()))?;
@@ -156,11 +174,13 @@ fn open_command(backend: &dyn MultiplexerBackend, dir: &str) -> Result<String, S
     }
     let canonical = crate::util::canonicalize_directory(dir);
     let base = Path::new(dir).file_name().and_then(|n| n.to_str()).unwrap_or("source");
-    let command = match resolve_session_target(base, &canonical, &sessions) {
-        SessionTarget::Reuse(id) => backend.focus_session(&id),
-        SessionTarget::Create(name) => backend.create_command(Path::new(dir), &name),
+    let (command, created) = match resolve_session_target(base, &canonical, &sessions) {
+        SessionTarget::Reuse(id) => (backend.focus_session(&id), None),
+        SessionTarget::Create(name) => {
+            (backend.create_command(Path::new(dir), &name), Some(name))
+        }
     };
-    command.ok_or_else(|| format!("could not build a {} command", backend.name()))
+    command.map(|c| (c, created)).ok_or_else(|| format!("could not build a {} command", backend.name()))
 }
 
 /// Worktrees that can be opened, labelled by branch. Bare entries have
@@ -168,7 +188,7 @@ fn open_command(backend: &dyn MultiplexerBackend, dir: &str) -> Result<String, S
 fn worktree_options(entries: Vec<WorktreeEntry>) -> Vec<SourceWorktreeOption> {
     entries
         .into_iter()
-        .filter(|e| !e.is_bare)
+        .filter(|e| !e.is_bare && !e.prunable)
         .map(|e| SourceWorktreeOption {
             label: e.branch.unwrap_or_else(|| "(detached)".to_string()),
             path: e.path,
@@ -313,6 +333,19 @@ impl App {
                 }
                 false
             }
+            SourceJobResult::WorktreeOpened { command: Err(e), .. } => {
+                // There is no list to go back to in the overlay.
+                self.source_picker = None;
+                self.set_status_message(e);
+                false
+            }
+            SourceJobResult::WorktreeOpened { dir, command: Ok(command) } => {
+                self.record_worktree_switch(&dir);
+                self.source_picker = None;
+                self.selection = Some(command);
+                self.pick_mode = Some(crate::tui::PickMode::Run);
+                true
+            }
             SourceJobResult::Worktrees(Err(e)) | SourceJobResult::Opened(Err(e)) => {
                 self.fail_source_picker(e);
                 false
@@ -366,7 +399,7 @@ mod tests {
     use super::*;
 
     fn entry(path: &str, branch: Option<&str>, is_bare: bool) -> WorktreeEntry {
-        WorktreeEntry { path: path.to_string(), branch: branch.map(str::to_string), is_bare }
+        WorktreeEntry { path: path.to_string(), branch: branch.map(str::to_string), is_bare, ..Default::default() }
     }
 
     #[test]

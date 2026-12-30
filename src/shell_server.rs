@@ -279,8 +279,12 @@ pub(crate) fn ensure_running() -> PathBuf {
         }
         None => {}
     }
-    if spawn_detached().is_ok() {
-        wait_until(Duration::from_secs(1), || UnixStream::connect(&socket).is_ok());
+    if let Ok(mut server) = spawn_detached() {
+        // Don't sit out the limit when the server gave up at once, e.g.
+        // because it can't use the socket directory.
+        wait_until(Duration::from_secs(1), || {
+            UnixStream::connect(&socket).is_ok() || !matches!(server.try_wait(), Ok(None))
+        });
     }
     socket
 }
@@ -294,7 +298,7 @@ fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) {
 
 /// Start `<this binary> shell-server` in its own session, detached
 /// from the calling shell's terminal.
-fn spawn_detached() -> Result<()> {
+fn spawn_detached() -> Result<std::process::Child> {
     use std::os::unix::process::CommandExt;
     let exe = std::env::current_exe()?;
     let mut cmd = std::process::Command::new(exe);
@@ -310,8 +314,7 @@ fn spawn_detached() -> Result<()> {
             Ok(())
         });
     }
-    cmd.spawn()?;
-    Ok(())
+    Ok(cmd.spawn()?)
 }
 
 /// `smarthistory shell-server [--stop|--status]`.

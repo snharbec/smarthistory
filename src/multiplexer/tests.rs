@@ -1150,6 +1150,7 @@
             current_command: String::new(),
             is_last: last,
             agent_waiting: false,
+            active: false,
         }
     }
 
@@ -1190,6 +1191,11 @@
     }
 
 #[test]
+fn failed_snapshot_command_does_not_report_an_empty_server() {
+    assert_eq!(super::run_bounded_without("sh", &["-c", "exit 1"], 5_000, &[]), None);
+}
+
+#[test]
 fn run_bounded_without_drops_the_named_variables() {
     // SAFETY: tests in this binary don't read this variable concurrently.
     unsafe { std::env::set_var("SMARTHISTORY_TEST_DROPPED", "set") };
@@ -1201,4 +1207,45 @@ fn run_bounded_without_drops_the_named_variables() {
     )
     .unwrap();
     assert_eq!(String::from_utf8_lossy(&out).trim(), "unset");
+}
+
+#[test]
+fn rex_typing_retry_delays_are_bounded() {
+    let delays = rex::typing_retry_delays_ms();
+    assert!(!delays.is_empty());
+    let total: u64 = delays.iter().sum();
+    assert!((1_000..=6_000).contains(&total), "total wait {total} ms");
+}
+
+/// `rex new --json` names the new session and its first terminal; the
+/// terminal is where `smarthistory rex new --send` types.
+#[test]
+fn rex_parse_new_session_reads_session_and_first_block() {
+    let reply = r#"{"session_id":"session:s1","initial_windows":[{"window_id":"window:w1","block_ids":["block:b1"],"revision":1}]}"#;
+    let created = rex::parse_new_session(reply).unwrap();
+    assert_eq!(created.session_id, "session:s1");
+    assert_eq!(created.first_block.as_deref(), Some("block:b1"));
+    let bare = rex::parse_new_session(r#"{"session_id":"session:s2"}"#).unwrap();
+    assert_eq!(bare.first_block, None);
+    assert!(rex::parse_new_session("{}").is_err());
+}
+
+/// A host connection under Rex: one new session whose terminal gets the
+/// `ssh` body and then the post-connect command typed into it.
+#[test]
+fn rex_create_running_command_types_each_line() {
+    let cmd = backend_for(MultiplexerKind::Rex)
+        .create_running_command(std::path::Path::new("/home/u"), "📖 Company", &["ssh lphar", "uptime"])
+        .expect("rex implements it");
+    assert_eq!(
+        cmd,
+        "smarthistory rex new '📖 Company' /home/u --send 'ssh lphar' --send uptime"
+    );
+}
+
+#[test]
+fn tmux_has_no_create_running_command() {
+    assert!(backend_for(MultiplexerKind::Tmux)
+        .create_running_command(std::path::Path::new("/tmp"), "x", &["ssh x"])
+        .is_none());
 }

@@ -1204,7 +1204,7 @@
         let path = write_temp_log("initial content\nno match here\n");
         let path_clone = path.clone();
         let handle = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(250));
+            std::thread::sleep(std::time::Duration::from_millis(80));
             use std::io::Write;
             let mut f = std::fs::OpenOptions::new()
                 .append(true)
@@ -1274,6 +1274,40 @@ file2
         assert!(out.contains("ls -la"));
         assert!(out.contains("file1"));
         assert!(!out.contains("\x1b["), "ANSI should be stripped: {out}");
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// The log may contain invalid UTF-8 and be far larger than the
+    /// part that is searched.
+    #[test]
+    fn extract_tmux_output_reads_the_end_of_a_huge_log() {
+        let path = write_temp_log("");
+        let mut log = b"$ mycmd\nold run\n".to_vec();
+        log.resize(TMUX_LOG_TAIL as usize + 100, b'x');
+        log.extend_from_slice(b"\n\xff\xfe\n$ mycmd\nnew run\n");
+        std::fs::write(&path, log).expect("write log");
+        let out = extract_tmux_output("mycmd", &path, Some(MAX_OUTPUT_LINES)).expect("extract");
+        assert_eq!(out, "$ mycmd\nnew run");
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// The capture runs behind the prompt, so the next prompt may be
+    /// in the log already. It isn't part of the output, even when the
+    /// `C` marker is missing and the command text has to be searched.
+    #[test]
+    fn extract_tmux_output_excludes_the_next_prompt() {
+        let path = write_temp_log("$ mycmd\nout\n\x1b]133;D;0\x07~/dir on main\n$ ");
+        let out = extract_tmux_output("mycmd", &path, Some(MAX_OUTPUT_LINES)).expect("extract");
+        assert_eq!(out, "$ mycmd\nout");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn extract_tmux_output_gives_up_soon_when_the_command_is_missing() {
+        let path = write_temp_log("something else\n");
+        let start = std::time::Instant::now();
+        assert!(extract_tmux_output("mycmd", &path, Some(MAX_OUTPUT_LINES)).is_err());
+        assert!(start.elapsed() < std::time::Duration::from_millis(450));
         std::fs::remove_file(&path).ok();
     }
 
@@ -3903,6 +3937,19 @@ tmuxpaneoutputdir=~/custom-tmux
             candidates,
             vec![("git push".to_string(), 2), ("git log".to_string(), 1)]
         );
+    }
+
+    /// Commands recorded within the same second follow each other in
+    /// the order they were inserted.
+    #[test]
+    fn next_command_candidates_orders_equal_timestamps_by_id() {
+        let conn = report_test_conn();
+        for (command, session) in [("a", "1"), ("b", "1"), ("a", "2"), ("c", "2")] {
+            insert_history(&conn, command, "/", session, 1000);
+        }
+        let next = |session| next_command_candidates(&conn, "a", 5, None, session).unwrap();
+        assert_eq!(next(None), vec![("b".to_string(), 1), ("c".to_string(), 1)]);
+        assert_eq!(next(Some("2")), vec![("c".to_string(), 1)]);
     }
 
     #[test]

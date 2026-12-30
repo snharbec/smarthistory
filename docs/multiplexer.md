@@ -121,7 +121,8 @@ tab, a **block** is a pane. The backend lives in
 Switching what the Rex app shows is a client action (`session.select`) that
 needs real session and window ids, so the staged commands go through small
 `smarthistory rex ...` helpers that resolve them first: `focus-pane` focuses the
-block inside its session (`rex focus`) and then shows that session and window;
+block inside its session and then shows that session and window (`--session`
+saves searching for the block);
 `focus-session` accepts an id or a label; `new` runs `rex new --json` and shows
 the created session.
 
@@ -143,9 +144,10 @@ background: one thread per host, every 3 s, waiting up to
 `REX_REMOTE_TIMEOUT_MS` (default 10000) for an answer. A host that doesn't
 answer is asked again after a pause that doubles up to 60 s. Its last good
 snapshot stays in the list for 60 s. Every snapshot the monitor writes contains
-the latest remote rows, and the TUI takes them from there. It asks the hosts
-itself only when no monitor is running, all in parallel and waiting up to
-`REX_PROBE_TIMEOUT_MS` (default 2000).
+the latest remote rows. The picker shows those immediately, then asks any
+configured hosts missing from that snapshot in parallel. Without a monitor
+it asks all configured hosts. Each host gets `REX_REMOTE_TIMEOUT_MS` to
+answer and appears as soon as it does, without moving the selection.
 
 Each `rex -S` call over ssh opens a new connection unless ssh reuses one. With
 `ControlMaster auto`, `ControlPath ~/.ssh/cm-%C` and `ControlPersist 10m` for
@@ -165,7 +167,12 @@ one to two.
 - Showing a remote session is a client action on that host. Your Rex app has a
   separate client there, so the helper finds it by the app's label (the label
   of the client that owns `$REX_BLOCK`).
-- Remote sessions are grouped as `host:label`.
+- Opening the connection is the slow part of a remote switch, so the helper sends
+  one script that focuses the block, finds the app and shows the session. The app
+  refuses to switch while you are typing, and the `Enter` that picked the row
+  counts, so the script retries for about four seconds, over the same connection.
+- Running sessions show `[local]` or `[host]` before their name. Search for
+  the host, the session label, or `host:label`.
 - Only the panes view goes remote. Directory markers and reusing a session for a
   source directory still use this machine's sessions, since remote paths
   aren't local paths. Commands typed on a remote host are recorded only by a
@@ -189,8 +196,9 @@ is currently rooted there. When the user picks a row:
 
 ### `*` mode (panes) — see [`docs/modes/panes.md`](modes/panes.md)
 
-The `*` view lists every pane across every session / workspace as a tree
-(workspace header + child panes indented). Selecting:
+The `*` view lists one row per running session / workspace, followed by
+destinations labeled **Switch** or **Create**. Press `F7` or search to
+see individual panes under their sessions. Selecting:
 
 - a **pane** row stages the per-pane focus command:
   `tmux select-pane -t <id> && tmux switch-client -t <id>` /
@@ -280,6 +288,9 @@ bind-key L run-shell "smarthistory last-session"
 ```
 
 For herdr, bind a key in its config to run `smarthistory last-session`.
+
+To go back to the previous git worktree of the same repository instead, use
+[`smarthistory last-worktree`](modes/worktree.md#switching-without-the-tui).
 
 ## Output capture
 

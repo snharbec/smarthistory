@@ -123,7 +123,7 @@
     }
 
     #[test]
-    fn read_preview_bytes_caps_at_4kb() {
+    fn read_preview_bytes_is_bounded_and_keeps_whole_characters() {
         let dir = std::env::temp_dir().join(format!(
             "smarthistory_files_test_{}_{}",
             std::process::id(),
@@ -132,15 +132,18 @@
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("big.txt");
         let mut f = std::fs::File::create(&path).unwrap();
-        // 8 KiB of repeating "abcd\n" — bounded read
-        // should return ≤ 4 KiB.
-        let chunk = "abcd\n".repeat(200); // 1000 bytes
-        for _ in 0..9 {
-            f.write_all(chunk.as_bytes()).unwrap();
-        }
+        // One byte, then 2-byte characters: the 64 KiB limit falls
+        // in the middle of one.
+        f.write_all(b"x").unwrap();
+        f.write_all("ä".repeat(50_000).as_bytes()).unwrap();
         drop(f);
         let preview = read_preview_bytes(&path).unwrap();
-        assert!(preview.len() <= 4096);
+        assert_eq!(preview.len(), 64 * 1024 - 1);
+        assert!(preview.ends_with('ä'));
+
+        // Not UTF-8 at all: no preview.
+        std::fs::write(&path, b"caf\xe9 au lait").unwrap();
+        assert!(read_preview_bytes(&path).is_none());
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
     }

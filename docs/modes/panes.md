@@ -6,45 +6,27 @@
 
 ![Panes mode demo](../../assets/demo-panes.gif)
 
-Panes mode lists every pane across every tmux session and every herdr workspace,
-organised as a tree. Live sessions are wrapped under one common `# Sessions`
-heading, with each session / workspace as a `## workspace-label` sub-heading
-underneath it, and its child panes indented one level further
-(`· [workspace-label] command  cwd`):
+Run `smarthistory tui --prefix '*'` to pick a session in tmux, herdr or Rex.
+The first destination is at the bottom, just like other prefixes. Press `Up`
+to move through the remaining choices. Headings stay above their groups.
 
-```md
-# Sessions
-
-## Smarthistory
-
-    · zsh
-
-## Home
-
-    · zsh
-```
-
-Selecting a row stages the command to focus that pane / workspace.
+- **Switch** — go to an existing session. Running sessions take one row each.
+  The preview shows the end of the session's active pane (Rex and herdr; tmux
+  has no preview). `F7` lists the panes to preview each one.
+- **Create** — start a new session at the directory or SSH destination shown.
+  Press `F9` to see just your saved directories, or `F8` for SSH hosts.
+  A saved entry says **Switch** instead if its session is already open.
+- **Enter** activates the selected row. On a section heading it folds or
+  unfolds that section. Press a filter key again to return to the overview.
 
 ## What it does
 
-- `*` (empty) — every pane across every multiplexer session / workspace.
-- `*nvim` — every pane whose `command` (or `cwd`) contains `nvim`, plus the
-  parent workspace header (group-aware filter).
-- The first text column is the agent / command; the second is the cwd; the third
-  is the timestamp.
-- Each pane row carries a `[workspace-label]` chip in the info color, e.g.
-  `[smarthistory]` or `[dir: Downloads]`. The chip is the primary signal when
-  the workspace header is hidden by a filter.
-- Every pane's name (its `current_command`, e.g. `zsh`, `claude`) renders bold,
-  always — so pane rows read distinctly from the `Directories`/`hosts` sections'
-  plain-text children.
-- A pane actually running something (an agent, an editor, a build — anything
-  other than a bare idle shell prompt) gets, on top of that, a dominant `▶ `
-  marker in the highlight color, so busy panes jump out immediately when
-  scanning a long list. An idle pane (just a shell prompt, no `current_command`)
-  has nothing to show and stays visually quiet — no marker, no name text
-  (there's none to render).
+- Type a session name to find it. An exact name takes priority over a partial
+  match in another pane's path.
+- Search also reveals individual panes. For example, `*nvim` shows matching
+  commands or paths under their sessions. `F7` shows the full live pane tree.
+- The number beside a running session counts panes, not agents. A `▶` marks
+  a pane with a foreground command.
 - An AI agent (Claude, Codex, pi, …) that is **waiting for input** swaps the
   `▶` for a `⏸` marker and renders in the agent-waiting color
   ([`tuicolor.agentwaiting`](../configuration.md#tuicolor), default the theme's
@@ -61,48 +43,25 @@ Selecting a row stages the command to focus that pane / workspace.
     outside Rex).
   - tmux: not detected.
 
-The tree is drawn with connectors: `▾`/`▸` for the `Sessions` / `Directories` /
-`hosts` groups, `●` for each live session, and `├` / `└` in front of its panes.
-A pane running something keeps its `▶` marker (`⏸` while an agent waits for
-input). With [`tui.glyphs=ascii`](../configuration.md#tuiglyphs) these become
-single-column ASCII characters.
+With [`tui.glyphs=ascii`](../configuration.md#tuiglyphs), markers and tree
+connectors use single-column ASCII characters.
 
 ## Workspace headers
 
-A workspace header row is rendered for every tmux session / herdr workspace that
-owns at least one pane. The header's command column shows the workspace label
-(e.g. `smarthistory`, `dir: Downloads`); selecting it stages the focus command
-for the whole workspace.
+A running session's `●` row switches to that session without selecting a
+specific pane. Its summary shows the pane count and any agents waiting for
+input. Use `F7` or search to choose a particular pane instead.
 
-## Sessions group header
-
-Whenever at least one live workspace is showing, a synthetic `# Sessions` row is
-inserted directly above the first one, wrapping all live workspaces under one
-common heading — the same `# `-headed look the `Directories`/`hosts` sections
-below already have. Each individual live workspace then renders as a `## `
-sub-heading nested underneath it, rather than its own top-level `# ` header.
-It's inserted as the last step of `panes::fetch`, after filtering — so it only
-appears when at least one live workspace survives the current filter (F7/F8/F9,
-a search query, etc.), and it doesn't change how individual live workspaces are
-filtered or group-scoped (see [Group-aware filter](#group-aware-filter) below) —
-each one is still its own independently matchable group, exactly as before.
+With Rex, `[local]` and `[host]` distinguish sessions with the same name.
+Enable [`rex.hosts=all`](../configuration.md#rexhosts) to include remote
+hosts. Their sessions appear under **Running sessions** as replies arrive,
+not in the `F8` list of saved SSH connections.
 
 ## Collapsing group headers
 
-`Enter` on the `# Sessions`, `# Directories`, `# hosts`, `# zoxide`, or
-`# worktrees` header **collapses**
-it instead of trying to focus something — a `▾` (expanded, the default) / `▸`
-(collapsed) triangle before the `#` shows the current state. Collapsing
-`# Sessions` hides every live workspace's `## ` sub-heading and all their panes
-in one shot; collapsing `# Directories` / `# hosts` hides just that section's
-own entries. `Enter` again expands it back. This is purely a display toggle,
-held in memory for the current launch only (not persisted to the session file,
-and not affected by the search filter — a collapsed group stays collapsed even
-if you type a query that would otherwise match one of its hidden children).
-
-An individual live workspace's own `## <label>` sub-heading is a different thing
-and is NOT collapsible — `Enter` on it still stages the focus command, same as
-before this feature existed. Only the top-level group headers toggle.
+`Enter` on a `▾` section heading hides its rows. Press `Enter` again on the
+same `▸` heading to show them. The setting lasts for this picker launch,
+including while searching. Individual sessions are always switch targets.
 
 ## Selecting a row
 
@@ -115,19 +74,18 @@ before this feature existed. Only the top-level group headers toggle.
   last focused in that tab, so it cannot pick between two panes sharing a tab),
   and `herdr agent focus` accepts only agent rows. The TUI exits and the parent
   shell runs the command — your terminal flips to the target pane.
-- `Enter` on a **workspace** sub-heading (`## <label>`) stages the
+- `Enter` on a **running session** (`●`) stages the
   workspace-focus command (no specific pane). Useful when the workspace is in
   another window / tab and you just want to land in it.
 - `Enter` on a **zoxide** / **worktree** row behaves exactly like selecting it
   in `~` / `;` mode — see
   [Directory groups](#directory-groups-zoxide-and-worktrees) below.
-- `Enter` on any `# ` group header (`Sessions`, `Directories`, `hosts`,
-  `zoxide`, `worktrees`)
+- `Enter` on any section heading
   collapses/expands it instead — see
   [Collapsing group headers](#collapsing-group-headers) above.
 
-Selecting a `Directories`/`Hosts` row for the first time creates a new tmux
-session / herdr workspace named after that entry (see
+Selecting a saved directory or SSH host for the first time creates a new
+session named after that entry (see
 [`docs/configuration.md`](../configuration.md#sessionkey)). A pane opened
 _inside_ that session later — directly in tmux/herdr, not through this picker —
 starts a plain local shell with no connection of its own; run
@@ -137,11 +95,8 @@ lookup.
 
 ## Number keys
 
-The first ten visible rows show a `1` … `9`, `0` badge. Pressing that digit
-activates the row right away, the same as selecting it and pressing `Enter`.
-This works for workspace headers, panes, sessions and hosts alike. The
-`Sessions` heading gets no number, since it has nothing to switch to. Numbers
-on live tmux session / herdr workspace headers are bold; the rest are dim.
+The first ten visible destinations show a `1` … `9`, `0` badge. Pressing that
+digit activates the row immediately. Section headings never get a number.
 
 - A plain digit only jumps while the filter is still empty (just `*`). Once
   you have typed filter text, digits type normally, so `*w4` or `*2024` still
@@ -149,7 +104,7 @@ on live tmux session / herdr workspace headers are bold; the rest are dim.
 - `Alt`+digit always jumps, even after filter text. On macOS the terminal
   must send Option as Meta (Esc+) for this.
 - With the filter empty, a digit that has no row behind it is ignored.
-- The numbers follow the screen: after scrolling, `1` is the top visible row.
+- `1` is the bottommost visible destination, including after scrolling.
 
 ## Session shortcuts
 
@@ -194,92 +149,43 @@ header is always kept as the group anchor.
 
 ## Configured groups: Directories and Hosts
 
-Below the live multiplexer workspaces, `*` mode appends two more groups built
-from your config, each with its own `# `-prefixed header row and indented
-children, same tree shape as a live workspace:
+- **Saved directories** come from `session.<key>` entries in
+  `~/.config/smarthistory/sessions` or the [main config](../configuration.md#sessionkey).
+  They match running sessions by name, not by directory. Two named sessions
+  can use the same path. The Details pane shows any startup command.
+- **SSH hosts** come from `host.<key>` entries in `~/.config/smarthistory/hosts`
+  or the main config. The reachability dot reflects ping status, not whether
+  a session is open.
 
-- **Directories** — the `session.<key>` quick-launch entries from
-  `~/.config/smarthistory/sessions` (or the main config file — see
-  [`docs/configuration.md#sessionkey`](../configuration.md#sessionkey)), e.g.
-  `session.home = "⛩️ Home"`, `session.home.dir = "~/"`. Displayed as
-  `# Directories` — despite the `session.<key>` config key name, these are
-  directory shortcuts, not multiplexer sessions, so the group is labeled for
-  what it actually is rather than the config syntax that defines it.
-- **Hosts** — the `host.<key>` entries (SSH connections) from
-  `~/.config/smarthistory/hosts` (or the main config file). Displayed as
-  `# hosts`.
-
-These groups use the _same_ group-aware filter as live workspaces: the header
-stays visible (with every sibling entry) as long as any row in the group
-matches, not just the one(s) that do. Searching `*Home` shows the `Directories`
-header and every configured directory entry, with `Home` pre-selected — not just
-the `Home` row with its header stripped away.
-
-**Group-name scoping**: a query token that's a case-insensitive substring of a group's displayed header
-label narrows the list to just that group, even though the token doesn't literally appear in any
-child row's own text — `dir` for `Directories`, `host`/`hosts` for `Hosts`, or **any live workspace's own name**,
-e.g. `note` for a workspace named `NoteSearch`. This works uniformly across all three kinds of group
-because they're all just `mode == "workspace"` header rows with a label — nothing about
-`Directories`/`Hosts` is special-cased. Combine a scope token with a content token to pick a specific
-entry within that group: `*note claude` scopes to the `NoteSearch` workspace via `note` (not "claude" —
-nothing about the workspace itself need mention "note", it's the workspace's own name that matches)
-and selects its `claude` pane specifically — the whole `NoteSearch` workspace stays shown, not narrowed
-to just that one pane, and a `claude` pane in a _different_, unscoped workspace is excluded entirely
-rather than accidentally selected. Useful whenever a name could otherwise be ambiguous between a
-directory shortcut, a host, and a live workspace of the same or a similar name. A scope token alone
-(`*dir`, `*note`) shows the whole group with its header selected; there's no single row to prefer
-without an accompanying content token. A scope token must be at least 3 characters — shorter tokens
-are treated as ordinary content (matching almost every group's label as a substring otherwise makes
-1–2 character searches unusably eager). This scoping only applies in Substring match mode (`Ctrl-F`
-default) — Fuzzy/Regex mode matches the whole query as one pattern and doesn't split it into scope
-vs. content tokens.
+In substring search, use `dir` or `hosts` to narrow by section, or combine a
+session name and command (`*note claude`). A match keeps the heading and
+matching rows, not unrelated siblings. A session name on its own reveals
+all its panes.
 
 ## Directory groups: zoxide and worktrees
 
 After `hosts`, two more groups list directories the same way their own prefix
 modes do:
 
-- **`# zoxide`** — the directories from the local `zoxide` database ([`~` mode](zoxide.md)), highest frecency first. Capped
-  at the top **10** _matching_ entries so a large zoxide database doesn't bury the other groups — the full
-  list is in `~` mode.
-- **`# worktrees`** — the `git worktree` checkouts of the repo containing the current directory ([`;` mode](worktree.md)),
-  shown by branch name with the path alongside.
+- **Recent directories (zoxide)** — up to ten matching directories, most
+  recently visited first. The full list is in [`~` mode](zoxide.md).
+- **Git worktrees** — checkouts of the current repository, shown by branch
+  name and path as in [`;` mode](worktree.md).
 
-Selecting a row does exactly what selecting it in its own mode does: a zoxide row goes through `~`
-mode's flow (including its "save this directory?" prompt for a directory not yet in `Directories`),
-and a worktree row stages the same create/focus session command as `;` mode. A `T` marker shows when a
-directory already has an active pane. A group is omitted when it has no entries (zoxide not
-installed, or not inside a git repo). Both lists are read once per picker launch, like the
-multiplexer snapshot. Both headers collapse like the others, and their labels scope the search
-(`*zox`, `*worktree`). The `F7`/`F8`/`F9` filters hide them.
-
-`F7` / `F8` / `F9` (below) do the same group restriction, just via a fixed keybinding instead of typing a
-token — the two mechanisms are complementary, not exclusive: `F9` toggles the `Directories`-only view,
-and typing `dir` as a token does the same thing without touching the filter keys.
-
-## Sources
-
-The panes view is built from two queries run once at TUI start:
-
-1. `tmux list-windows -a` for tmux (parsed to extract `pane_id`, `pane_current_path`, `window_id`,
-   `session_name`).
-2. `herdr workspace list` + `herdr pane list` for herdr.
-
-The multiplexer is selected via `multiplexer=tmux|herdr|rex` in the config (default `tmux`). The snapshot is
-cached for the session and not refreshed on navigation.
+The picker switches to a pane already in that directory or creates a new
+session there. A zoxide directory that is not saved yet prompts you to save
+it first. `F7`, `F8` and `F9` hide both sections.
 
 ## `--panes-filter` initial filter
 
-`F7` / `F8` / `F9` cycle the panes filter between `all`, `windows` (live multiplexer panes only), `hosts` (the `#
-hosts` block only), `sessions` (the `# Directories` block only — the filter's internal name/config value
-stays `sessions` for backward compatibility, but also accepts `directories` / `directory` / `dir` / `dirs` as
-aliases). The active filter is shown as a chip in the mode strip, labeled `DIRECTORIES` for the
-sessions/directories filter.
+`all` opens the overview. `windows` (`F7`) shows running sessions with their
+panes, `hosts` (`F8`) shows SSH hosts, and `sessions` (`F9`) shows saved
+directories. `directories`, `directory`, `dir` and `dirs` are aliases for
+`sessions`.
 
 ## Cross-references
 
-- [Directories mode — the per-directory view; `#` shows the _unique_ directories the shell has been in, `*`
-  shows every pane currently running in them](directories.md)
+- [Directories mode — browse unique directories from shell history](directories.md)
 - [`smarthistory pane-exec` — reconnect a freshly opened pane/window without going through this picker](../configuration.md#hostkey)
 - [TECHNICAL — multiplexer backend details](../../TECHNICAL.md#multiplexer-integration)
 - [README — multiplexer integration](../../README.md#multiplexer-integration-tmux--herdr)

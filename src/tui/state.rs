@@ -1381,6 +1381,8 @@ pub enum SourcePickerPhase {
     Pick,
     /// Resolving the session to open.
     Opening,
+    /// Creating a worktree, then opening it.
+    Creating,
 }
 
 /// One selectable worktree in [`SourcePicker`].
