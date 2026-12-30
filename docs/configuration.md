@@ -822,7 +822,9 @@ How the list is drawn. It applies to the live dropdown, the predictions and the
 history box of `Up` / `Down`.
 
 - `box`: a frame around the rows.
-- `plain`: no frame, only the rows. The selected row is a colored band.
+- `plain`: no frame, only the rows, with an empty line above them (and above the
+  [key hints](#dropdownhints)) if the window is high enough. The selected row is a
+  colored band.
 - `card`: a frame with a title in the top edge, and the position in the list.
 
 `plain` and `card` color what you typed inside each row and scroll when the list
@@ -831,10 +833,13 @@ is longer than the screen has room for. Colors come from your
 [`dropdown.boxchars`](#dropdownboxchars).
 
 ```
- ✓  git status                                  5m
- ✓  git stash pop                              12h
- ✗  git push                                    3d
- ↑↓ move   ⇥ insert   ↵ run   esc close       1/3
+$ git status
+
+    ✓  git status                       5m  ↵ run
+    ✓  git stash pop                           12h
+    ✗  git push                                 3d
+
+    ↑↓ move   ⇥ insert   esc close            1/3
 ```
 
 ```ini
@@ -857,6 +862,10 @@ These looks are modeled on [Figxit](https://figxit.com)'s inline list.
 Ends the list with the keys you can use right now and the position in the list.
 In the `card` look the keys are in the bottom edge. Has no effect in the `box`
 look.
+
+What `Enter` does is shown at the end of the selected row: `run`, or `insert` if it
+only [inserts](#argument-completion) the row. With a theme that has RGB colors, this
+marker has its own background. It moves to the key hints if the row needs the space.
 
 ### `dropdown.icons`
 

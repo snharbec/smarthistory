@@ -13,7 +13,8 @@ All notable changes to this project will be documented in this file.
 - zsh: `dropdown.look=plain` and `dropdown.look=card` draw the live dropdown and
   the `Up` / `Down` box without a frame, or with a title and the position in the
   list. With them, `dropdown.hints` adds a line of key hints, `dropdown.icons`
-  chooses the row icons and `dropdown.panel=tint` adds a background.
+  chooses the row icons and `dropdown.panel=tint` adds a background. The selected
+  row then also shows what `Enter` does.
 - zsh: `complete.enabled=on` adds subcommands, options and values with their
   descriptions to the live dropdown, for about 900 tools. Run
   `smarthistory specs update` once to download the specs, which come from

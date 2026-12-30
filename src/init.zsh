@@ -1468,6 +1468,10 @@ typeset -g _smarthistory_dropdown_hl_dim="fg=8"  # bright-black/gray fallback
 # Background behind the list for `dropdown.panel=tint`. Empty without a
 # theme that has RGB colors: `config get palette` then has no `panel`.
 typeset -g _smarthistory_dropdown_hl_panel=""
+# Backgrounds of the marker on the selected row that says what Enter does:
+# usually, and for a dangerous row. Also only with RGB colors.
+typeset -g _smarthistory_dropdown_hl_action=""
+typeset -g _smarthistory_dropdown_hl_caution=""
 # `bat --theme` argument for the `dropdown.highlight` feature —
 # "dark" or "light", matching `bg`'s perceived brightness the exact
 # way `highlight_with_bat`'s `bat_theme_arg()` does (Rust side, used
@@ -1606,6 +1610,14 @@ if [[ "$_smarthistory_dropdown_enabled" = "1" ]]; then
                 panel)
                     [[ "$_smarthistory_dropdown_panel" == "tint" ]] && (( _smarthistory_dropdown_color_ok )) \
                         && _smarthistory_dropdown_hl_panel=$(_smarthistory_color_to_hlspec "$_smarthistory_dropdown_palette_value" bg)
+                    ;;
+                action)
+                    (( _smarthistory_dropdown_color_ok )) \
+                        && _smarthistory_dropdown_hl_action=$(_smarthistory_color_to_hlspec "$_smarthistory_dropdown_palette_value" bg)
+                    ;;
+                caution)
+                    (( _smarthistory_dropdown_color_ok )) \
+                        && _smarthistory_dropdown_hl_caution=$(_smarthistory_color_to_hlspec "$_smarthistory_dropdown_palette_value" bg)
                     ;;
                 fg)
                     # Text colour for the selected-row band. Comes
@@ -1833,10 +1845,14 @@ _smarthistory_dropdown_holds() {
 # mechanism as the box in `_smarthistory_dropdown_paint`, which calls this
 # and has already set the accent for predictions:
 #
-#   plain:  + git status        5m      card:  +- History (dir) --- 1/3 -+
-#           x git stahs         2h             | + git status        5m |
-#           Up/Down select     1/3             +- Up/Down select -------+
+#   plain:  (empty line)                card:  +- History (dir) --- 1/3 -+
+#           + git status        5m             | + git status        5m |
+#           x git stahs         2h             | x git stahs         2h |
+#           (empty line)                       +- Up/Down select -------+
+#           Up/Down select     1/3
 #
+# The empty lines are left out in a low window. With key hints, the
+# selected row ends with a marker that says what Enter does to it.
 # A list that is too long for the screen scrolls with the selection.
 _smarthistory_list_paint() {
     local -i n=${#_smarthistory_dropdown_candidates}
@@ -1845,6 +1861,14 @@ _smarthistory_list_paint() {
         card=1 chrome=2
     elif (( _smarthistory_dropdown_hints )); then
         chrome=1
+    fi
+    # Lines for the space around a `plain` list, if there is enough left.
+    local -i air=$(( card ? 0 : 1 + _smarthistory_dropdown_hints ))
+    (( air )) && [[ -n "$_smarthistory_dropdown_hl_panel" ]] && (( air++ ))
+    if (( LINES - 4 - chrome - air >= (n < 3 ? n : 3) )); then
+        (( chrome += air ))
+    else
+        air=0
     fi
     if (( n == 0 )); then
         POSTDISPLAY=""
@@ -1916,12 +1940,16 @@ _smarthistory_list_paint() {
     # Only keys that do something right now. Tab and Enter take a row
     # once one is selected; Esc closes the live dropdown only.
     local -a hints=()
+    local enter=run
     if (( _smarthistory_dropdown_hints )); then
         if (( sel >= 0 )); then
             hints=("$keys_move" move)
-            [[ "$_smarthistory_dropdown_enabled" = "1" && "$_smarthistory_dropdown_active_kind" != "history" ]] \
-                && hints+=("$key_tab" insert)
-            hints+=("$key_enter" run)
+            if _smarthistory_dropdown_holds $(( sel + 1 )); then
+                enter=insert
+            elif [[ "$_smarthistory_dropdown_enabled" = "1" && "$_smarthistory_dropdown_active_kind" != "history" ]]; then
+                hints+=("$key_tab" insert)
+            fi
+            hints+=("$key_enter" $enter)
         else
             hints=("$keys_move" select)
         fi
@@ -1932,6 +1960,10 @@ _smarthistory_list_paint() {
         out+=$'\n'
         _smarthistory_list_edge "$tl" "$tr" "$title" "$count"
     fi
+    # Above the prompt, the space belongs on the other side.
+    local -i above=0
+    (( _smarthistory_history_above )) && [[ "$_smarthistory_dropdown_active_kind" == "history" ]] && above=1
+    (( air && ! above )) && _smarthistory_list_blank
 
     # Age column, as wide as the widest age shown, and for suggestions
     # the column of their names, at most 40% of the list.
@@ -1943,14 +1975,16 @@ _smarthistory_list_paint() {
             && (( ${(m)#_smarthistory_dropdown_labels[idx]} > name_width )) \
             && name_width=${(m)#_smarthistory_dropdown_labels[idx]}
     done
-    # Space, caret, icon and space before the text; one space after it.
-    local -i lead=4 room shown start row_start text_width hit
+    # Indent, caret, icon and two spaces before the text; one space after it.
+    local indent="   "
+    local -i lead=7 icons=1 room shown start row_start text_width hit
     (( name_width > name_max )) && name_width=name_max
-    [[ "$_smarthistory_dropdown_icons" == "none" ]] && lead=2
+    [[ "$_smarthistory_dropdown_icons" == "none" ]] && lead=5 icons=0
     room=$(( inner - lead - 1 ))
     (( age_width )) && room=$(( room - age_width - 2 ))
     (( room < 4 )) && room=4 age_width=0
-    local text raw icon icon_spec caret on base needle lower word span kind about
+    local text raw icon icon_spec caret on base needle lower word span kind about marker
+    local -i fit
     local -a parts
     for (( i = 0; i < rows; i++ )); do
         idx=$(( top + i + 1 ))
@@ -1982,19 +2016,37 @@ _smarthistory_list_paint() {
         text=${REPLY//$'\n'/; }
         # One column each, so the highlight offsets stay valid.
         text=${text//[[:cntrl:]]/ }
+        # What Enter does, at the end of the selected row, unless the
+        # command or the start of the description needs the space.
+        marker="" fit=room
+        if (( idx - 1 == sel && _smarthistory_dropdown_hints )); then
+            marker=" $key_enter $enter "
+            at=${(m)#text}
+            [[ -n "$kind" ]] && (( at < name_width )) && at=name_width
+            [[ -n "$about" ]] && (( at += 3 + (${(m)#about} < 12 ? ${(m)#about} : 12) ))
+            (( fit -= $#marker + (age_width > 0) ))
+            if (( at + 2 > fit )); then
+                marker="" fit=room
+            else
+                # Said here, so not in the footer again.
+                at=${hints[(I)$key_enter]}
+                hints[at,at+1]=()
+            fi
+            at=$#out
+        fi
         shown=$#text
-        if (( ${(m)#text} > room )); then
+        if (( ${(m)#text} > fit )); then
             # Drop whole characters: a wide one may not fit exactly.
-            text=${text[1,room-1]}
-            while (( ${(m)#text} > room - 1 )); do text=${text[1,-2]}; done
+            text=${text[1,fit-1]}
+            while (( ${(m)#text} > fit - 1 )); do text=${text[1,-2]}; done
             shown=$#text
             text+=$more
         fi
         text_width=${(m)#text}
         if [[ -n "$about" ]]; then
             # The description, three columns after the names.
-            (( at = room - (text_width > name_width ? text_width : name_width) - 3 ))
-            if (( at >= 8 )); then
+            (( at = fit - (text_width > name_width ? text_width : name_width) - 3 - 2 * (${#marker} > 0) ))
+            if (( at >= 8 || at >= ${(m)#about} )); then
                 (( ${(m)#about} > at )) && about="${(mr:at-1:)about}$more"
             else
                 about=""
@@ -2010,10 +2062,10 @@ _smarthistory_list_paint() {
             :)  icon_spec=$dim ;;
             *)  icon_spec=$_smarthistory_dropdown_hl_error ;;
         esac
-        if (( lead == 4 )); then
-            out+="$caret$icon  "
+        if (( icons )); then
+            out+="$indent$caret$icon  "
         else
-            out+="$caret "
+            out+="$indent$caret "
         fi
         start=$#out
         out+=$text
@@ -2024,18 +2076,29 @@ _smarthistory_list_paint() {
             out+=$about
             text_width=$(( (text_width > name_width ? text_width : name_width) + 3 + ${(m)#about} ))
         fi
-        out+=${(l:room-text_width:: :)}
+        out+=${(l:fit-text_width:: :)}
         if (( age_width )); then
             out+="  ${(l:age_width:: :)_smarthistory_dropdown_meta[idx]}"
         fi
-        out+=" "
+        [[ -n "$marker" ]] && (( age_width )) && out+=" "
+        out+="$marker "
         # Whole row first, then the parts on top of it.
         [[ -n "$base" ]] && _hl+=("$at $#out $base")
+        if [[ -n "$marker" ]]; then
+            word=$_smarthistory_dropdown_hl_action
+            [[ -n "$kind" && "${_smarthistory_dropdown_flags[idx]}" == "!" ]] && word=$_smarthistory_dropdown_hl_caution
+            if [[ -n "$word" ]]; then
+                word+=${_smarthistory_dropdown_hl_sel_fg:+,$_smarthistory_dropdown_hl_sel_fg}
+            else
+                word=$band
+            fi
+            _hl+=("$(( $#out - 1 - $#marker )) $(( $#out - 1 )) ${word:+$word,}bold")
+        fi
         [[ -n "$about" && -n "$dim" ]] && (( idx - 1 != sel )) \
             && _hl+=("$hit $(( hit + $#about )) $dim$on")
         [[ -n "$kind" && "${_smarthistory_dropdown_flags[idx]}" == "!" && -n "$_smarthistory_dropdown_hl_error" ]] \
             && _hl+=("$start $((start + shown)) $_smarthistory_dropdown_hl_error$on")
-        (( lead == 4 )) && [[ -n "$icon_spec" ]] && _hl+=("$((at + 1)) $((at + 2)) $icon_spec$on")
+        (( icons )) && [[ -n "$icon_spec" ]] && _hl+=("$((at + $#indent + 1)) $((at + $#indent + 2)) $icon_spec$on")
         (( age_width )) && [[ -n "$dim" ]] && (( idx - 1 != sel )) \
             && _hl+=("$(( $#out - 1 - age_width )) $(( $#out - 1 )) $dim$on")
         if (( idx - 1 == sel )); then
@@ -2073,16 +2136,26 @@ _smarthistory_list_paint() {
         out+=$'\n'
         _smarthistory_list_edge "$bl" "$br" "" "" "${hints[@]}"
     elif (( _smarthistory_dropdown_hints )); then
+        (( air )) && _smarthistory_list_blank
         out+=$'\n'
         row_start=$#out
-        out+=" "
-        _smarthistory_list_hints $(( width - $#count - 4 )) "${hints[@]}"
+        out+="$indent "
+        _smarthistory_list_hints $(( width - $#count - 4 - $#indent )) "${hints[@]}"
         text_width=$(( $#out - row_start ))
         out+="${(l:width-text_width-$#count-1:: :)}$count "
         # First, so that the keys painted above stay on top.
         [[ -n "$dim$panel" ]] && _hl=("$row_start $#out ${dim:-$panel}${dim:+$on_panel}" "${_hl[@]}")
     fi
+    (( air )) && { (( above )) || [[ -n "$panel" ]] } && _smarthistory_list_blank
     _smarthistory_dropdown_splice
+}
+
+# Append an empty line to the caller's `out`, on the panel if there is one.
+_smarthistory_list_blank() {
+    out+=$'\n'
+    [[ -n "$panel" ]] || return 0
+    _hl+=("$#out $(( $#out + width )) $panel")
+    out+=${(l:width:: :)}
 }
 
 # The icon for a history row with the exit status `$1` (empty: unknown),
