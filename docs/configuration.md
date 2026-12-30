@@ -43,6 +43,31 @@ value" so you can confirm what the TUI actually sees.
 
 ---
 
+## Changing settings on screen
+
+`smarthistory config` opens an editor for every setting on this page, in the
+style of `figxit config`.
+
+| Key | |
+|---|---|
+| `Up` / `Down` | move |
+| `Left` / `Right` | change the value |
+| `Enter` | open a page, type a value, or press a new key for an action |
+| `Delete` | go back to the default, or remove an entry (press twice) |
+| `/` | search all settings |
+| `u` | undo the last change |
+| `Esc` | back |
+
+On the key bindings page, `a` adds a second key, `x` unbinds the action and `e`
+lets you type the key, for example `Esc`, which can't be pressed there.
+
+Each change is saved at once. Only the line of that setting is changed: comments,
+order and lines smarthistory doesn't know stay as they are. New sessions and hosts
+go to the `sessions` and `hosts` files, existing ones are changed where they are.
+Shells that are already open keep their settings until you start a new one.
+
+The [`JIRA_*` variables](#jira---mode) can only be set in the environment.
+
 ## Table of contents
 
 - [Capture & output](#capture--output)

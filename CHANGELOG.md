@@ -6,6 +6,10 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- `smarthistory config` opens an editor for all settings, in the style of
+  `figxit config`: with descriptions, a preview of the dropdown and of themes, a
+  search and undo. It saves each change at once and leaves the rest of the config
+  file, comments included, as it is.
 - zsh: `dropdown.look=plain` and `dropdown.look=card` draw the live dropdown and
   the `Up` / `Down` box without a frame, or with a title and the position in the
   list. With them, `dropdown.hints` adds a line of key hints, `dropdown.icons`

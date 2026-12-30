@@ -219,6 +219,7 @@ smarthistory pane-exec                  # reconnect the current tmux/herdr sessi
 smarthistory last-session [--print]     # switch back to the previous tmux session / herdr workspace
 smarthistory last-worktree [--dir D] [--print]  # switch back to the previously visited git worktree
 smarthistory create-note [--title T] [--content C]  # open the create-note dialog directly (see below)
+smarthistory config                    # change the settings on screen
 smarthistory config get <key>          # print a resolved config value
 smarthistory config list               # print all config values
 smarthistory config check              # validate the config file

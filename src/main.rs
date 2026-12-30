@@ -5,6 +5,7 @@ mod browser;
 mod codegraph;
 #[cfg(unix)]
 mod complete;
+mod config_ui;
 mod daemon;
 mod debounce;
 mod files;
@@ -541,14 +542,14 @@ enum Commands {
     Completions {
         shell: clap_complete::Shell,
     },
-    /// Read or validate the resolved configuration.
+    /// Change the settings on screen, or read and validate them.
     ///
-    /// Used by the zsh precmd hook to discover the tmux pane output
-    /// directory. See the `Commands:` list below for the `get` /
-    /// `check` / `list` sub-commands.
+    /// Without a sub-command, opens an editor for every setting of
+    /// `~/.config/smarthistory/config`. The zsh precmd hook uses `get`
+    /// to discover the tmux pane output directory.
     Config {
         #[command(subcommand)]
-        action: ConfigAction,
+        action: Option<ConfigAction>,
     },
     /// Time tracking: report on project sessions, or (in later
     /// phases) select the active project explicitly.
@@ -10754,7 +10755,8 @@ fn run_command(args: Args) -> anyhow::Result<()> {
                 params![canonical, kind, project_slug, now],
             )?;
         }
-        Commands::Config { action } => match action {
+        Commands::Config { action: None } => crate::config_ui::run()?,
+        Commands::Config { action: Some(action) } => match action {
             ConfigAction::Get { key } => {
                 let cfg = Config::load();
                 match key.as_str() {
