@@ -84,7 +84,7 @@ pub fn canonical_language(lang: &str) -> String {
 /// `PALETTE` thread-local (populated by `install_palette`) — should
 /// resolve to `syntect`'s light or dark bundled theme variant, so
 /// syntax colors contrast correctly with the TUI's background.
-fn is_light_theme() -> bool {
+pub(crate) fn is_light_theme() -> bool {
     crate::tui::theme::palette_storage::PALETTE.with(|p| p.borrow().is_light_theme)
 }
 

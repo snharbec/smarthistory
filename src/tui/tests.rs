@@ -5974,6 +5974,202 @@ fn llm_preview_disappears_when_leaving_llm_mode() {
     }
 }
 
+/// Put an automatic suggestion for `description` in flight and
+/// return the sending end that answers it.
+fn llm_preview_in_flight(
+    app: &mut App,
+    description: &str,
+) -> std::sync::mpsc::Sender<Result<String, crate::llm::LlmError>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.llm_in_flight = true;
+    app.llm_request = Some(LlmRequest {
+        request_type: LlmRequestType::Preview {
+            description: description.to_string(),
+        },
+        receiver: rx,
+        cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    tx
+}
+
+fn llm_app_answering(query: &str, response: &str) -> App {
+    make_llm_app(
+        query,
+        FakeLlm {
+            response: response.to_string(),
+            error: None,
+            describe_response: String::new(),
+            correct_response: String::new(),
+        },
+    )
+}
+
+/// Typing only arms the debounce. It used to ask the LLM on every
+/// key, on the UI thread.
+#[test]
+fn llm_typing_does_not_ask_before_the_pause() {
+    let mut app = llm_app_answering("=", "ls");
+    for c in "list".chars() {
+        app.push_char(c);
+    }
+    app.backspace();
+    assert!(app.llm_preview.is_none());
+    assert!(app.llm_debounce_started.is_some());
+}
+
+/// The request runs on its own thread: with a server that accepts
+/// but doesn't answer, `llm_maybe_autocall` still returns at once,
+/// and doesn't start a second request meanwhile.
+#[test]
+fn llm_autocall_does_not_wait_for_the_server() {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut app = llm_app_answering("=list", "");
+    app.llm_config = Some(crate::llm::LlmConfig {
+        url: format!("http://{}", server.local_addr().unwrap()),
+        model: "m".to_string(),
+    });
+    let past = std::time::Instant::now() - std::time::Duration::from_secs(2);
+    app.llm_debounce_started = Some(past);
+    let start = std::time::Instant::now();
+    app.llm_maybe_autocall();
+    assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    assert!(app.llm_in_flight);
+
+    // Changed text and another pause: still the same request.
+    app.push_char('s');
+    app.llm_debounce_started = Some(past);
+    app.llm_maybe_autocall();
+    assert!(matches!(
+        &app.llm_request.as_ref().unwrap().request_type,
+        LlmRequestType::Preview { description } if description == "list"
+    ));
+}
+
+#[test]
+fn llm_preview_for_an_edited_description_is_dropped() {
+    let mut app = llm_app_answering("=list files", "");
+    let tx = llm_preview_in_flight(&mut app, "list");
+    tx.send(Ok("ls".to_string())).unwrap();
+    app.process_pending_llm_request();
+    assert!(app.llm_preview.is_none());
+    assert!(!app.llm_in_flight);
+}
+
+/// A failed suggestion stays silent and isn't retried until the
+/// text changes.
+#[test]
+fn llm_preview_failure_is_silent_and_not_repeated() {
+    let mut app = make_llm_app(
+        "=list",
+        FakeLlm {
+            response: String::new(),
+            error: Some(crate::llm::LlmError::NotConfigured),
+            describe_response: String::new(),
+            correct_response: String::new(),
+        },
+    );
+    app.llm_debounce_started =
+        Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+    app.llm_maybe_autocall();
+    assert!(app.status_message.is_none());
+    assert!(app.llm_debounce_started.is_none());
+}
+
+/// The suggestion goes in above the list; the row the user moved
+/// to meanwhile must stay selected.
+#[test]
+fn llm_preview_arrival_keeps_the_selected_row() {
+    let mut app = llm_app_answering("=list", "");
+    for (id, command) in [(1, "=list a"), (2, "=list b"), (3, "=list c")] {
+        app.conn
+            .execute(
+                "INSERT INTO history (id, command, directory, session_id, exit_code, timestamp, mode) \
+                 VALUES (?1, ?2, '/', 's', -1, ?1, 'llm')",
+                rusqlite::params![id, command],
+            )
+            .unwrap();
+    }
+    app.last_fetch_key = None;
+    app.refresh();
+    app.list_state.select(Some(1));
+    let before = app.selected_row().unwrap().id;
+    let tx = llm_preview_in_flight(&mut app, "list");
+    tx.send(Ok("ls".to_string())).unwrap();
+    app.process_pending_llm_request();
+    assert_eq!(app.merged_rows()[0].id, -1);
+    assert_eq!(app.selected_row().unwrap().id, before);
+}
+
+/// Enter while the suggestion is on its way uses that request.
+#[test]
+fn run_llm_query_takes_over_the_pending_preview() {
+    let mut app = llm_app_answering("=list", "should not be called");
+    let tx = llm_preview_in_flight(&mut app, "list");
+    app.run_llm_query();
+    assert!(app.selection.is_none());
+    tx.send(Ok("ls".to_string())).unwrap();
+    app.process_pending_llm_request();
+    assert_eq!(app.selection.as_deref(), Some("ls"));
+}
+
+#[test]
+fn cancelling_a_pending_llm_preview_does_not_ask_again() {
+    let mut app = llm_app_answering("=list", "ls");
+    app.llm_touch();
+    let _tx = llm_preview_in_flight(&mut app, "list");
+    assert!(!dispatch_action(&mut app, Action::Cancel));
+    assert!(!app.llm_in_flight);
+    app.llm_maybe_autocall();
+    assert!(app.llm_preview.is_none());
+    assert!(app.llm_debounce_started.is_none());
+}
+
+/// Previews are looked up before every frame: a file is read again
+/// only after it changed, whether or not it had anything to show.
+#[test]
+fn file_head_preview_is_cached_until_the_file_changes() {
+    let mut app = llm_app_answering("", "");
+    let dir = std::env::temp_dir().join(format!("smarthistory_head_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("a.txt");
+    std::fs::write(&path, b"\0binary").unwrap();
+    assert!(app.file_head_preview(&path).is_none());
+    assert_eq!(app.file_head_cache.len(), 1, "a miss must be remembered too");
+
+    // A marker in the cache shows whether it is used.
+    app.file_head_cache.values_mut().next().unwrap().preview = Some("cached".to_string());
+    assert_eq!(app.file_head_preview(&path), Some("cached"));
+
+    let long: String = (1..=80).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(&path, long).unwrap();
+    let preview = app.file_head_preview(&path).unwrap().to_string();
+    assert_eq!(preview.lines().count(), SOURCE_CONTEXT_LINES);
+    assert!(preview.contains("line 50"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Deleting still updates the list, including when it leaves the
+/// query empty (where the search that follows does nothing).
+#[test]
+fn deleting_refreshes_the_list() {
+    let mut app = global_test_app(&[("git status", 1), ("ls", 2)]);
+    for c in "gi".chars() {
+        app.push_char(c);
+    }
+    assert_eq!(app.merged_rows().len(), 1);
+    app.backspace();
+    assert_eq!(app.merged_rows().len(), 1);
+    app.backspace();
+    assert_eq!(app.merged_rows().len(), 2);
+    for c in "ls git".chars() {
+        app.push_char(c);
+    }
+    app.delete_word_backward();
+    assert_eq!(app.merged_rows().len(), 1);
+    app.delete_word_backward();
+    assert_eq!(app.merged_rows().len(), 2);
+}
+
 /// Fast-path: when a fresh preview exists for
 /// the live description, `run_llm_query`
 /// reuses it without making a second HTTP
