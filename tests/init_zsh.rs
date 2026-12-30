@@ -112,7 +112,7 @@ fn has_span(d: &Drawn, text: &str, spec: &str) -> bool {
 fn every_look_fills_the_same_width() {
     // The box counts characters, not columns, so no wide ones for it.
     let narrow: Vec<_> = ROWS.iter().filter(|r| r.0.is_ascii()).copied().collect();
-    for (look, rows, extra) in [("box", &narrow[..], 2), ("plain", ROWS, 0), ("card", ROWS, 2)] {
+    for (look, rows, extra) in [("box", &narrow[..], 2), ("plain", ROWS, 1), ("card", ROWS, 2)] {
         for columns in [24, 64, 200] {
             let config = format!("dropdown.look={look}\ndropdown.icons=unicode\ndropdown.boxchars=unicode\n");
             let Some(d) = paint(
@@ -122,7 +122,8 @@ fn every_look_fills_the_same_width() {
                 return;
             };
             assert_eq!(d.lines.len(), rows.len() + extra, "{look}: {:#?}", d.lines);
-            assert!(d.widths.iter().all(|w| *w == columns - 1), "{look} {columns}: {:?}\n{:#?}", d.widths, d.lines);
+            let skip = usize::from(look == "plain");
+            assert!(d.widths.iter().skip(skip).all(|w| *w == columns - 1), "{look} {columns}: {:?}\n{:#?}", d.widths, d.lines);
         }
     }
 }
@@ -135,11 +136,12 @@ fn plain_rows_have_icon_text_and_age() {
     ) else {
         return;
     };
-    assert_eq!(d.lines[0], " +  git status                      5m ");
+    assert_eq!(d.lines[0], "", "space above the list");
+    assert_eq!(d.lines[1], "    +  git status                   5m ");
     // A line break is shown as `; `, a long command is cut.
-    assert!(d.lines[2].starts_with("    echo a; printf git  "), "{}", d.lines[2]);
-    assert!(d.lines[3].contains("~   4d "), "{}", d.lines[3]);
-    assert!(d.lines[4].starts_with(" x  gti stash"));
+    assert!(d.lines[3].starts_with("       echo a; printf git  "), "{}", d.lines[3]);
+    assert!(d.lines[4].contains("~   4d "), "{}", d.lines[4]);
+    assert!(d.lines[5].starts_with("    x  gti stash"));
     // Bold on the match only, wherever it is in the row.
     assert_eq!(d.spans.iter().filter(|(t, s)| t == "git" && s.ends_with("bold")).count(), 4);
 }
@@ -159,15 +161,23 @@ fn selected_row_is_a_band_with_ghost_text() {
         return;
     };
     assert_eq!(d.ghost, " status");
-    let band = &d.spans.iter().find(|(t, _)| *t == d.lines[0]).expect("a span over the whole row").1;
+    let band = &d.spans.iter().find(|(t, _)| *t == d.lines[1]).expect("a span over the whole row").1;
     assert!(band.contains("bg=") && band.contains("fg="), "{band}");
-    let other = &d.spans.iter().find(|(t, _)| *t == d.lines[1]).expect("the panel behind the row").1;
+    let other = &d.spans.iter().find(|(t, _)| *t == d.lines[2]).expect("the panel behind the row").1;
     assert!(other.starts_with("bg=#") && !band.contains(other.as_str()), "{other}");
     // Every color on the panel brings the panel's background along.
     let icon = d.spans.iter().find(|(t, _)| t == "x").unwrap();
     assert!(icon.1.ends_with(other.as_str()), "{icon:?}");
-    let footer = d.lines.last().unwrap();
-    assert!(footer.starts_with(" Up/Down move   Tab insert   Enter run   Esc close"), "{footer}");
+    // Space above, before the footer, and at the end of a panel.
+    let blank: Vec<bool> = d.lines.iter().map(|l| l.trim().is_empty()).collect();
+    assert_eq!(blank, [true, false, false, false, false, false, true, false, true]);
+    assert!(d.widths.iter().all(|w| *w == 59), "the panel has no gaps: {:?}", d.widths);
+    // The row says what Enter does, the footer then doesn't.
+    assert!(d.lines[1].ends_with(" 5m  Enter run  "), "{:?}", d.lines[1]);
+    let marker = &d.spans.iter().find(|(t, _)| t == " Enter run ").expect("a marker").1;
+    assert!(marker.contains("bg=#") && marker.ends_with(",bold") && !marker.contains(band.split(',').next().unwrap()), "{marker}");
+    let footer = &d.lines[7];
+    assert!(footer.starts_with("    Up/Down move   Tab insert   Esc close"), "{footer}");
     assert!(footer.ends_with(" 1/5 "), "{footer}");
 }
 
@@ -187,8 +197,8 @@ fn long_list_scrolls_to_the_selection() {
     };
     assert_eq!(d.lines.len(), 5, "{:#?}", d.lines);
     assert!(d.lines[0].starts_with("+- History (sess) -") && d.lines[0].ends_with(" 5/5 -+"), "{}", d.lines[0]);
-    assert!(d.lines[1].starts_with("|  echo a; printf git"), "{}", d.lines[1]);
-    assert!(d.lines[3].starts_with("|  gti stash"), "{}", d.lines[3]);
+    assert!(d.lines[1].starts_with("|     echo a; printf git"), "{}", d.lines[1]);
+    assert!(d.lines[3].starts_with("|     gti stash"), "{}", d.lines[3]);
 }
 
 #[test]
@@ -210,11 +220,11 @@ fn suggestions_show_name_and_description() {
         ) else {
             return;
         };
-        assert!(d.widths.iter().all(|w| *w == 55), "{look}: {:?}\n{:#?}", d.widths, d.lines);
+        assert!(d.widths.iter().skip(usize::from(look == "plain")).all(|w| *w == 55), "{look}: {:?}\n{:#?}", d.widths, d.lines);
         if look == "plain" {
-            assert_eq!(d.lines[1], " >  checkout, co   Switch branches                     ");
-            assert!(d.lines[2].starts_with(" >  clean          Remove untracked files from"), "{}", d.lines[2]);
-            assert!(d.lines[2].ends_with("th~     "), "{:?}", d.lines[2]);
+            assert_eq!(d.lines[2], "    >  checkout, co   Switch branches                  ");
+            assert!(d.lines[3].starts_with("    >  clean          Remove untracked files from"), "{}", d.lines[3]);
+            assert!(d.lines[3].ends_with("~     "), "{:?}", d.lines[3]);
             assert!(has_span(&d, "clean", "fg=#e08585"), "dangerous: {:#?}", d.spans);
         }
     }
@@ -231,4 +241,43 @@ fn predictions_have_their_own_title_and_color() {
     };
     assert!(d.lines[0].starts_with("╭─ Next ─") && d.lines[0].ends_with(" 2 ─╮"), "{}", d.lines[0]);
     assert!(has_span(&d, &d.lines[0], "fg=5"), "{:#?}", d.spans);
+}
+
+#[test]
+fn marker_says_what_enter_does() {
+    let args = r#"
+        _smarthistory_dropdown_candidates+=('git checkout ' 'git clean')
+        _smarthistory_dropdown_kinds=('' command command) _smarthistory_dropdown_flags=('' + '!')
+        _smarthistory_dropdown_labels=('' 'checkout, co' clean)
+        _smarthistory_dropdown_abouts=('' 'Switch branches' 'Remove untracked files from the working tree')"#;
+    let draw = |name: &str, look: &str, width: usize, selected: usize, rows: &[(&str, &str, &str)]| {
+        let config = format!("dropdown.look={look}\ndropdown.boxchars=unicode\ndropdown.hints=on\n");
+        let p = Paint { config: &config, size: (width, 24), kind: "search", selected: Some(selected), rows };
+        paint_with(name, &p, if rows.len() == 1 { args } else { "" })
+    };
+    let Some(d) = draw("marker-value", "card", 70, 1, &ROWS[..1]) else { return };
+    assert!(d.lines[2].ends_with(" ↵ insert  │"), "needs a value: {}", d.lines[2]);
+    assert!(d.lines[2].contains("checkout, co   Switch branches  "), "{}", d.lines[2]);
+    let usual = d.spans.iter().find(|(t, _)| t == " ↵ insert ").unwrap().1.clone();
+    assert!(d.lines.last().unwrap().starts_with("╰─ ↑↓ move   esc close ─"), "{:?}", d.lines.last());
+
+    let d = draw("marker-danger", "card", 70, 2, &ROWS[..1]).unwrap();
+    assert!(d.lines[3].contains("…") && d.lines[3].ends_with(" ↵ insert  │"), "{}", d.lines[3]);
+    assert_ne!(d.spans.iter().find(|(t, _)| t == " ↵ insert ").unwrap().1, usual, "in another color");
+    assert!(d.widths.iter().all(|w| *w == 69), "{:?}", d.widths);
+
+    // A long command keeps its space, and the footer says it instead.
+    let d = draw("marker-long", "plain", 70, 3, ROWS).unwrap();
+    assert!(d.lines[4].ends_with("…   4d "), "{:?}", d.lines[4]);
+    assert!(d.lines.last().unwrap().contains("↵ run"), "{:?}", d.lines.last());
+}
+
+#[test]
+fn low_windows_have_no_space_to_spare() {
+    let config = "dropdown.look=plain\ndropdown.hints=on\n";
+    let p = |lines| Paint { config, size: (60, lines), kind: "search", selected: None, rows: ROWS };
+    let Some(d) = paint("low", &p(9)) else { return };
+    assert_eq!(d.lines.len(), 5, "four rows and the footer: {:#?}", d.lines);
+    let d = paint("low-enough", &p(10)).unwrap();
+    assert_eq!(d.lines.len(), 6, "three rows, the footer and space: {:#?}", d.lines);
 }

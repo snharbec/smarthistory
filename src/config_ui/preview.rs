@@ -29,6 +29,9 @@ impl Palette {
     fn panel(&self) -> Option<Color> {
         Config::panel_css(&self.0).map(|css| color(&css))
     }
+    fn marker(&self) -> Option<Color> {
+        Config::marker_css(&self.0, false).map(|css| color(&css))
+    }
 }
 
 struct Sample {
@@ -118,9 +121,16 @@ pub(super) fn list(app: &App, room: usize) -> Vec<Line<'static>> {
         if unicode { ["╭", "╮", "╰", "╯", "─", "│"] } else { ["+", "+", "+", "+", "-", "|"] };
     let keys: Vec<(&str, &str)> = match (hints, unicode) {
         (false, _) => Vec::new(),
-        (_, true) => vec![("↑↓", "move"), ("⇥", "insert"), ("↵", "run"), ("esc", "close")],
-        (_, false) => vec![("Up/Down", "move"), ("Tab", "insert"), ("Enter", "run"), ("Esc", "close")],
+        (_, true) => vec![("↑↓", "move"), ("⇥", "insert"), ("esc", "close")],
+        (_, false) => vec![("Up/Down", "move"), ("Tab", "insert"), ("Esc", "close")],
     };
+    // What Enter does is on the selected row. The first one never needs more.
+    let marker = match (hints, unicode) {
+        (false, _) => "",
+        (_, true) => " ↵ run ",
+        (_, false) => " Enter run ",
+    };
+    let blank = || Line::styled(" ".repeat(room), ground);
     let hint_spans = |base: Style| {
         let mut spans = Vec::new();
         for (i, (key, action)) in keys.iter().enumerate() {
@@ -152,6 +162,8 @@ pub(super) fn list(app: &App, room: usize) -> Vec<Line<'static>> {
             (Vec::new(), Vec::new())
         };
         out.push(edge(tl, tr, title, end));
+    } else {
+        out.push(blank());
     }
     let names = rows.iter().filter(|r| !r.kind.is_empty()).map(|r| r.text.width()).max().unwrap_or(0);
     for (i, row) in rows.iter().enumerate() {
@@ -161,7 +173,7 @@ pub(super) fn list(app: &App, room: usize) -> Vec<Line<'static>> {
         if look == "box" {
             spans.push(Span::styled(if i == 0 { " > " } else { "   " }, base));
         } else {
-            spans.push(Span::styled(" ", base));
+            spans.push(Span::styled("    ", base));
         }
         let symbol = icon(&icons, row);
         let tone = match (row.kind, row.exit) {
@@ -183,9 +195,13 @@ pub(super) fn list(app: &App, room: usize) -> Vec<Line<'static>> {
             spans.push(Span::styled(row.about, quiet));
         }
         let inner = room.saturating_sub(if framed { 2 } else { 0 });
-        let pad = inner.saturating_sub(width(&spans) + row.age.width() + 1);
+        let marker = if i == 0 { marker } else { "" };
+        let gap = if marker.is_empty() { "" } else { " " };
+        let pad = inner.saturating_sub(width(&spans) + row.age.width() + gap.len() + marker.width() + 1);
         spans.push(Span::styled(" ".repeat(pad), base));
-        spans.push(Span::styled(format!("{} ", row.age), quiet));
+        spans.push(Span::styled(format!("{}{gap}", row.age), quiet));
+        spans.push(Span::styled(marker, base.bg(palette.marker().unwrap_or(palette.get("selection"))).bold()));
+        spans.push(Span::styled(" ", base));
         if framed {
             spans.insert(0, Span::styled(side, frame));
             spans.push(Span::styled(side, frame));
@@ -201,12 +217,16 @@ pub(super) fn list(app: &App, room: usize) -> Vec<Line<'static>> {
         }
         out.push(edge(bl, br, inside, Vec::new()));
     } else if hints {
+        out.push(blank());
         let base = ground.fg(dim);
-        let mut spans = vec![Span::styled(" ", base)];
+        let mut spans = vec![Span::styled("    ", base)];
         spans.extend(hint_spans(base));
         let pad = room.saturating_sub(width(&spans) + count.width() + 1);
         spans.push(Span::styled(format!("{}{count} ", " ".repeat(pad)), base));
         out.push(Line::from(spans));
+    }
+    if !framed && panel.is_some() {
+        out.push(blank());
     }
     out
 }

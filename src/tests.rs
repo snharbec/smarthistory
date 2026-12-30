@@ -2083,6 +2083,9 @@ tmuxpaneoutputdir=~/custom-tmux
         assert_eq!(panel("#000000", "#ffffff").as_deref(), Some("#0f0f0f"));
         assert_eq!(panel("#ffffff", "#000000").as_deref(), Some("#efefef"));
         assert_eq!(panel("black", "#ffffff"), None);
+        let palette = [("selection", "#000000".into()), ("accent", "#0000ff".into()), ("error", "#ff0000".into())];
+        assert_eq!(Config::marker_css(&palette, false).as_deref(), Some("#00004c"));
+        assert_eq!(Config::marker_css(&palette, true).as_deref(), Some("#3f0000"));
     }
 
     /// `color_to_css` is the round-trip partner of

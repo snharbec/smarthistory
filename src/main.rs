@@ -4488,6 +4488,22 @@ impl Config {
     /// moved a little toward its `fg`. `None` when either isn't an RGB
     /// color, since the 16 terminal colors have no shade that subtle.
     fn panel_css(palette: &[(&'static str, String)]) -> Option<String> {
+        Self::mix_css(palette, "bg", "fg", 6)
+    }
+
+    /// The background of the marker on the selected row of the dropdown
+    /// that says what Enter does, and the one for a dangerous row.
+    fn marker_css(palette: &[(&'static str, String)], danger: bool) -> Option<String> {
+        if danger {
+            Self::mix_css(palette, "selection", "error", 25)
+        } else {
+            Self::mix_css(palette, "selection", "accent", 30)
+        }
+    }
+
+    /// The palette's `from` color moved `percent` toward `to`. `None`
+    /// unless both are RGB colors.
+    fn mix_css(palette: &[(&'static str, String)], from: &str, to: &str, percent: u16) -> Option<String> {
         use ratatui::style::Color;
         let rgb = |key: &str| {
             let (_, css) = palette.iter().find(|(k, _)| *k == key)?;
@@ -4496,8 +4512,8 @@ impl Config {
                 _ => None,
             }
         };
-        let (bg, fg) = (rgb("bg")?, rgb("fg")?);
-        let mix = |i: usize| ((u16::from(bg[i]) * 94 + u16::from(fg[i]) * 6) / 100) as u8;
+        let (from, to) = (rgb(from)?, rgb(to)?);
+        let mix = |i: usize| ((u16::from(from[i]) * (100 - percent) + u16::from(to[i]) * percent) / 100) as u8;
         Some(crate::tui::theme::color_to_css(Color::Rgb(mix(0), mix(1), mix(2))))
     }
 
@@ -10881,6 +10897,11 @@ fn run_command(args: Args) -> anyhow::Result<()> {
                         }
                         if let Some(panel) = Config::panel_css(&palette) {
                             println!("panel={panel}");
+                        }
+                        for (key, danger) in [("action", false), ("caution", true)] {
+                            if let Some(color) = Config::marker_css(&palette, danger) {
+                                println!("{key}={color}");
+                            }
                         }
                     }
                     other => anyhow::bail!("unknown config key: {other}"),
