@@ -22455,8 +22455,8 @@ fn fetch_session_panes_end_to_end_real_tmux() {
             panes += 1;
             assert!(
                 r.session_id.starts_with('%'),
-                "pane id must look like %N, got {:?}",
-                r.session_id
+                "pane {panes} of {:?} has no %N id",
+                header.command
             );
             assert!(
                 r.output.starts_with('@'),
