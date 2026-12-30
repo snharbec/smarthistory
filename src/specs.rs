@@ -18,7 +18,7 @@
 //! signature is checked there and not on every read: completion runs on
 //! every key, and the file is the user's own afterwards.
 //!
-//! Specs in figxit's folder for your own ones come first, see [`personal`].
+//! Your own specs come first, see [`personal`].
 
 mod personal;
 
@@ -309,7 +309,7 @@ impl Catalog {
     }
 }
 
-/// The folder of your own specs, the one figxit uses.
+/// The folder of your own specs.
 pub(crate) fn personal_dir() -> PathBuf {
     personal::dir()
 }
