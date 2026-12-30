@@ -2050,6 +2050,31 @@ tmuxpaneoutputdir=~/custom-tmux
         }
     }
 
+    #[test]
+    fn dropdown_look_settings_parse_and_reject_bad_values() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.dropdown_limit_text(), "6");
+        cfg.parse(
+            "dropdown.look=card\ndropdown.hints=on\ndropdown.icons=nerd\ndropdown.panel=tint\ndropdown.limit=auto\n",
+        );
+        cfg.parse("dropdown.look=round\ndropdown.icons=emoji\ndropdown.panel=red\ndropdown.limit=0\n");
+        assert_eq!(cfg.dropdown_look, "card");
+        assert!(cfg.dropdown_hints);
+        assert_eq!(cfg.dropdown_icons, "nerd");
+        assert_eq!(cfg.dropdown_panel, "tint");
+        assert_eq!(cfg.dropdown_limit_text(), "auto");
+        cfg.parse("dropdown.limit=12\n");
+        assert_eq!(cfg.dropdown_limit, Some(12));
+    }
+
+    #[test]
+    fn panel_color_needs_an_rgb_background() {
+        let panel = |bg: &str, fg: &str| Config::panel_css(&[("bg", bg.into()), ("fg", fg.into())]);
+        assert_eq!(panel("#000000", "#ffffff").as_deref(), Some("#0f0f0f"));
+        assert_eq!(panel("#ffffff", "#000000").as_deref(), Some("#efefef"));
+        assert_eq!(panel("black", "#ffffff"), None);
+    }
+
     /// `color_to_css` is the round-trip partner of
     /// `resolve_color`: a `Rgb(r, g, b)` from a built-in theme
     /// must come back as `#rrggbb`, and every standard ANSI

@@ -1,0 +1,199 @@
+//! Draws the zsh dropdown for real: evaluates `smarthistory init zsh` in
+//! a `zsh -f` with its own `HOME`, calls the paint function on a fixed set
+//! of candidates and checks the text and highlights it hands to zle.
+//! Skipped where zsh isn't installed.
+#![cfg(unix)]
+
+use std::path::PathBuf;
+use std::process::Command;
+
+struct Drawn {
+    /// The list, without the first line (the text after the cursor).
+    lines: Vec<String>,
+    /// Display width of each line, as zsh counts it.
+    widths: Vec<usize>,
+    ghost: String,
+    /// `region_highlight` as (highlighted text, spec).
+    spans: Vec<(String, String)>,
+}
+
+struct Paint<'a> {
+    config: &'a str,
+    size: (usize, usize),
+    kind: &'a str,
+    selected: Option<usize>,
+    /// (command, age, exit status)
+    rows: &'a [(&'a str, &'a str, &'a str)],
+}
+
+const ROWS: &[(&str, &str, &str)] = &[
+    ("git status", "5m", "0"),
+    ("git commit -m \"日本語のメッセージ\"", "12h", "0"),
+    ("echo a\\nprintf git", "3d", ""),
+    ("git log --oneline --graph --decorate --all --since=yesterday -- src/very/long", "4d", "0"),
+    ("gti stash", "10d", "127"),
+];
+
+fn paint(name: &str, p: &Paint) -> Option<Drawn> {
+    if Command::new("zsh").arg("--version").output().is_err() {
+        eprintln!("zsh not found, skipping");
+        return None;
+    }
+    let home = PathBuf::from("/tmp").join(format!("sh-zsh-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join(".config/smarthistory")).unwrap();
+    std::fs::write(
+        home.join(".config/smarthistory/config"),
+        format!("shellserver.enabled=off\ndropdown.enabled=on\ntheme.dark=luna\n{}", p.config),
+    )
+    .unwrap();
+    let list = |f: fn(&(&str, &str, &str)) -> String| {
+        p.rows.iter().map(|r| format!("'{}'", f(r).replace('\'', "'\\''"))).collect::<Vec<_>>().join(" ")
+    };
+    let script = format!(
+        r#"eval "$(smarthistory init zsh)"
+        COLUMNS={} LINES={} BUFFER=git LBUFFER=git
+        _smarthistory_dropdown_candidates=({}) _smarthistory_dropdown_meta=({}) _smarthistory_dropdown_exit=({})
+        _smarthistory_dropdown_active_kind={} _smarthistory_dropdown_chosen={} _smarthistory_dropdown_selected={}
+        _smarthistory_dropdown_paint
+        for l in "${{(@f)POSTDISPLAY}}"; do print -r -- "L${{(m)#l}} $l"; done
+        all=$BUFFER$POSTDISPLAY
+        for h in "${{region_highlight[@]}}"; do
+            f=(${{=h}}); t=${{all[f[1]+1,f[2]]}}; print -r -- "H$f[3] ${{t//$'\n'/}}"
+        done"#,
+        p.size.0,
+        p.size.1,
+        list(|r| r.0.to_string()),
+        list(|r| r.1.to_string()),
+        list(|r| r.2.to_string()),
+        p.kind,
+        u8::from(p.selected.is_some()),
+        p.selected.unwrap_or(0),
+    );
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_smarthistory"));
+    let path = format!("{}:{}", bin.parent().unwrap().display(), std::env::var("PATH").unwrap_or_default());
+    let out = Command::new("zsh")
+        .args(["-f", "-c", &script])
+        .env("HOME", &home)
+        .env("PATH", path)
+        .env("COLORTERM", "truecolor")
+        .env("LC_ALL", "C.UTF-8")
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    let text = String::from_utf8(out.stdout).unwrap();
+    let mut lines = Vec::new();
+    let mut widths = Vec::new();
+    let mut spans = Vec::new();
+    for line in text.lines() {
+        if let Some((width, rest)) = line.strip_prefix('L').and_then(|l| l.split_once(' ')) {
+            widths.push(width.parse().unwrap());
+            lines.push(rest.to_string());
+        } else if let Some((spec, rest)) = line.strip_prefix('H').and_then(|l| l.split_once(' ')) {
+            spans.push((rest.to_string(), spec.to_string()));
+        }
+    }
+    assert!(!lines.is_empty(), "nothing drawn: {}", String::from_utf8_lossy(&out.stderr));
+    widths.remove(0);
+    Some(Drawn { ghost: lines.remove(0), lines, widths, spans })
+}
+
+fn has_span(d: &Drawn, text: &str, spec: &str) -> bool {
+    d.spans.iter().any(|(t, s)| t == text && s == spec)
+}
+
+#[test]
+fn every_look_fills_the_same_width() {
+    // The box counts characters, not columns, so no wide ones for it.
+    let narrow: Vec<_> = ROWS.iter().filter(|r| r.0.is_ascii()).copied().collect();
+    for (look, rows, extra) in [("box", &narrow[..], 2), ("plain", ROWS, 0), ("card", ROWS, 2)] {
+        for columns in [24, 64, 200] {
+            let config = format!("dropdown.look={look}\ndropdown.icons=unicode\ndropdown.boxchars=unicode\n");
+            let Some(d) = paint(
+                &format!("width-{look}-{columns}"),
+                &Paint { config: &config, size: (columns, 24), kind: "search", selected: None, rows },
+            ) else {
+                return;
+            };
+            assert_eq!(d.lines.len(), rows.len() + extra, "{look}: {:#?}", d.lines);
+            assert!(d.widths.iter().all(|w| *w == columns - 1), "{look} {columns}: {:?}\n{:#?}", d.widths, d.lines);
+        }
+    }
+}
+
+#[test]
+fn plain_rows_have_icon_text_and_age() {
+    let Some(d) = paint(
+        "plain",
+        &Paint { config: "dropdown.look=plain\n", size: (40, 24), kind: "search", selected: None, rows: ROWS },
+    ) else {
+        return;
+    };
+    assert_eq!(d.lines[0], " +  git status                      5m ");
+    // A line break is shown as `; `, a long command is cut.
+    assert!(d.lines[2].starts_with("    echo a; printf git  "), "{}", d.lines[2]);
+    assert!(d.lines[3].contains("~   4d "), "{}", d.lines[3]);
+    assert!(d.lines[4].starts_with(" x  gti stash"));
+    // Bold on the match only, wherever it is in the row.
+    assert_eq!(d.spans.iter().filter(|(t, s)| t == "git" && s.ends_with("bold")).count(), 4);
+}
+
+#[test]
+fn selected_row_is_a_band_with_ghost_text() {
+    let Some(d) = paint(
+        "band",
+        &Paint {
+            config: "dropdown.look=plain\ndropdown.panel=tint\ndropdown.hints=on\n",
+            size: (60, 24),
+            kind: "search",
+            selected: Some(0),
+            rows: ROWS,
+        },
+    ) else {
+        return;
+    };
+    assert_eq!(d.ghost, " status");
+    let band = &d.spans.iter().find(|(t, _)| *t == d.lines[0]).expect("a span over the whole row").1;
+    assert!(band.contains("bg=") && band.contains("fg="), "{band}");
+    let other = &d.spans.iter().find(|(t, _)| *t == d.lines[1]).expect("the panel behind the row").1;
+    assert!(other.starts_with("bg=#") && !band.contains(other.as_str()), "{other}");
+    // Every color on the panel brings the panel's background along.
+    let icon = d.spans.iter().find(|(t, _)| t == "x").unwrap();
+    assert!(icon.1.ends_with(other.as_str()), "{icon:?}");
+    let footer = d.lines.last().unwrap();
+    assert!(footer.starts_with(" Up/Down move   Tab insert   Enter run   Esc close"), "{footer}");
+    assert!(footer.ends_with(" 1/5 "), "{footer}");
+}
+
+#[test]
+fn long_list_scrolls_to_the_selection() {
+    let Some(d) = paint(
+        "scroll",
+        &Paint {
+            config: "dropdown.look=card\ndropdown.icons=none\n",
+            size: (50, 9),
+            kind: "search",
+            selected: Some(4),
+            rows: ROWS,
+        },
+    ) else {
+        return;
+    };
+    assert_eq!(d.lines.len(), 5, "{:#?}", d.lines);
+    assert!(d.lines[0].starts_with("+- History (sess) -") && d.lines[0].ends_with(" 5/5 -+"), "{}", d.lines[0]);
+    assert!(d.lines[1].starts_with("|  echo a; printf git"), "{}", d.lines[1]);
+    assert!(d.lines[3].starts_with("|  gti stash"), "{}", d.lines[3]);
+}
+
+#[test]
+fn predictions_have_their_own_title_and_color() {
+    let config = "dropdown.look=card\ndropdown.boxchars=unicode\ntuicolor.warning=magenta\n";
+    let Some(d) = paint(
+        "predict",
+        &Paint { config, size: (50, 24), kind: "predict", selected: None, rows: &[("make", "", ""), ("ls", "", "")] },
+    ) else {
+        return;
+    };
+    assert!(d.lines[0].starts_with("╭─ Next ─") && d.lines[0].ends_with(" 2 ─╮"), "{}", d.lines[0]);
+    assert!(has_span(&d, &d.lines[0], "fg=5"), "{:#?}", d.spans);
+}

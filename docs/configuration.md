@@ -74,6 +74,10 @@ value" so you can confirm what the TUI actually sees.
   - [`dropdown.highlight`](#dropdownhighlight)
   - [`dropdown.matchmode`](#dropdownmatchmode)
   - [`dropdown.boxchars`](#dropdownboxchars)
+  - [`dropdown.look`](#dropdownlook)
+  - [`dropdown.hints`](#dropdownhints)
+  - [`dropdown.icons`](#dropdownicons)
+  - [`dropdown.panel`](#dropdownpanel)
   - [`dropdown.historyposition`](#dropdownhistoryposition)
   - [`dropdown.predict`](#dropdownpredict)
 - [Autosuggestions](#autosuggestions)
@@ -637,15 +641,16 @@ opening the TUI or re-running it.
 
 ### `dropdown.limit`
 
-|                  |                  |
-| ---------------- | ---------------- |
-| **Type**         | positive integer |
-| **Default**      | `6`              |
-| **Env override** | —                |
+|                  |                            |
+| ---------------- | -------------------------- |
+| **Type**         | positive integer \| `auto` |
+| **Default**      | `6`                        |
+| **Env override** | —                          |
 
 Maximum number of candidates shown in the dropdown. Passed as `--limit` to the
 same `smarthistory search` call the `Up`/`Down` history-walk widget already
-uses.
+uses. `auto` sizes the list to half the height of the terminal, with at least 8
+rows.
 
 ```ini
 dropdown.limit=10
@@ -776,6 +781,75 @@ Read once at shell-init time; it takes a new shell (or re-running
 dropdown.enabled=on
 dropdown.boxchars=unicode
 ```
+
+### `dropdown.look`
+
+| | |
+|---|---|
+| **Type** | `box` \| `plain` \| `card` |
+| **Default** | `box` |
+
+How the list is drawn. It applies to the live dropdown, the predictions and the
+history box of `Up` / `Down`.
+
+- `box`: a frame around the rows.
+- `plain`: no frame, only the rows. The selected row is a colored band.
+- `card`: a frame with a title in the top edge, and the position in the list.
+
+`plain` and `card` color what you typed inside each row and scroll when the list
+is longer than the screen has room for. Colors come from your
+[theme](#tuicolor). The characters of the frame follow
+[`dropdown.boxchars`](#dropdownboxchars).
+
+```
+ ✓  git status                                  5m
+ ✓  git stash pop                              12h
+ ✗  git push                                    3d
+ ↑↓ move   ⇥ insert   ↵ run   esc close       1/3
+```
+
+```ini
+dropdown.look=plain
+dropdown.hints=on
+dropdown.icons=unicode
+dropdown.boxchars=unicode
+dropdown.limit=auto
+```
+
+These looks are modeled on [Figxit](https://figxit.com)'s inline list.
+
+### `dropdown.hints`
+
+| | |
+|---|---|
+| **Type** | `on` \| `off` |
+| **Default** | `off` |
+
+Ends the list with the keys you can use right now and the position in the list.
+In the `card` look the keys are in the bottom edge. Has no effect in the `box`
+look.
+
+### `dropdown.icons`
+
+| | |
+|---|---|
+| **Type** | `ascii` \| `unicode` \| `nerd` \| `none` |
+| **Default** | `ascii` |
+
+The icon before each row, which shows whether the command succeeded: `+` and `x`,
+`✓` and `✗`, or icons from a [Nerd Font](https://www.nerdfonts.com). Has no effect
+in the `box` look.
+
+### `dropdown.panel`
+
+| | |
+|---|---|
+| **Type** | `none` \| `tint` |
+| **Default** | `none` |
+
+`tint` puts a background behind the list that is slightly different from the
+theme's own. It needs a theme (or `tuicolor.bg` and `tuicolor.fg`) with `#rrggbb`
+colors. Has no effect in the `box` look.
 
 ### `dropdown.historyposition`
 
@@ -1970,11 +2044,15 @@ exist?" reference; the sections above are the long-form per-key docs.
 | `tui.glyphs`                    | `unicode` \| `ascii`              | `unicode`                                                        | [`tui.glyphs`](#tuiglyphs)                                                |
 | `dropdown.enabled`              | `on` \| `off`                     | `off`                                                            | [Live dropdown completion](#live-dropdown-completion)                     |
 | `autosuggest.enabled`           | `on` \| `off`                     | `off`                                                            | [Autosuggestions](#autosuggestions)                                       |
-| `dropdown.limit`                | positive int                      | `6`                                                              | [Live dropdown completion](#live-dropdown-completion)                     |
+| `dropdown.limit`                | positive int \| `auto`            | `6`                                                              | [Live dropdown completion](#live-dropdown-completion)                     |
 | `dropdown.minchars`             | non-negative int                  | `1`                                                              | [Live dropdown completion](#live-dropdown-completion)                     |
 | `dropdown.highlight`            | `on` \| `off`                     | `off`                                                            | [Live dropdown completion](#live-dropdown-completion)                     |
 | `dropdown.matchmode`            | `prefix` \| `substring`           | `prefix`                                                         | [Live dropdown completion](#live-dropdown-completion)                     |
 | `dropdown.boxchars`             | `ascii` \| `unicode`              | `ascii`                                                          | [Live dropdown completion](#live-dropdown-completion)                     |
+| `dropdown.look`                 | `box` \| `plain` \| `card`        | `box`                                                            | [Live dropdown completion](#live-dropdown-completion)                     |
+| `dropdown.hints`                | `on` \| `off`                     | `off`                                                            | [Live dropdown completion](#live-dropdown-completion)                     |
+| `dropdown.icons`                | `ascii` \| `unicode` \| `nerd` \| `none` | `ascii`                                                          | [Live dropdown completion](#live-dropdown-completion)                     |
+| `dropdown.panel`                | `none` \| `tint`                  | `none`                                                           | [Live dropdown completion](#live-dropdown-completion)                     |
 | `dropdown.historyposition`      | `above` \| `below`                | `below`                                                          | [Live dropdown completion](#live-dropdown-completion)                     |
 | `dropdown.predict`              | `on` \| `off`                     | `off`                                                            | [Live dropdown completion](#live-dropdown-completion)                     |
 | `commentexpand.enabled`         | `on` \| `off`                     | `off`                                                            | [Comment expansion](#comment-expansion)                                   |

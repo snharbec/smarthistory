@@ -1956,7 +1956,11 @@ fn print_config_list<W: std::fmt::Write>(f: &mut W, cfg: &Config) {
         "  shellserver.monitor.interval = {}",
         cfg.shell_server_monitor_interval_ms
     );
-    let _ = writeln!(f, "  dropdown.limit = {}", cfg.dropdown_limit);
+    let _ = writeln!(f, "  dropdown.limit = {}", cfg.dropdown_limit_text());
+    let _ = writeln!(f, "  dropdown.look = {}", cfg.dropdown_look);
+    let _ = writeln!(f, "  dropdown.hints = {}", if cfg.dropdown_hints { "on" } else { "off" });
+    let _ = writeln!(f, "  dropdown.icons = {}", cfg.dropdown_icons);
+    let _ = writeln!(f, "  dropdown.panel = {}", cfg.dropdown_panel);
     let _ = writeln!(f, "  dropdown.minchars = {}", cfg.dropdown_min_chars);
     let _ = writeln!(f, "  segments.minwords = {}", cfg.segments_min_words);
     let _ = writeln!(
@@ -2456,8 +2460,23 @@ pub struct Config {
     /// `init.zsh` via `smarthistory config get dropdown.limit` at
     /// shell-init time and passed as `--limit` to the same
     /// `smarthistory search` call Up/Down already uses. Set via
-    /// `dropdown.limit=<N>`.
-    dropdown_limit: usize,
+    /// `dropdown.limit=<N>`. `None` is `dropdown.limit=auto`: the
+    /// widget sizes the list to half the terminal's height.
+    dropdown_limit: Option<usize>,
+    /// How the dropdown is drawn: `box` (default), `plain` (no frame)
+    /// or `card` (a frame with a title and a count). Set via
+    /// `dropdown.look`. The three fields below only apply to `plain`
+    /// and `card`.
+    dropdown_look: String,
+    /// Whether the list ends with a line of key hints and the current
+    /// position. Set via `dropdown.hints=on|off`.
+    dropdown_hints: bool,
+    /// The row icons: `ascii`, `unicode`, `nerd` or `none`. Set via
+    /// `dropdown.icons`.
+    dropdown_icons: String,
+    /// The background behind the list: `none`, or `tint` for the
+    /// palette's `panel` color. Set via `dropdown.panel`.
+    dropdown_panel: String,
     /// Minimum number of typed characters (after the cursor is at
     /// end-of-buffer) before the dropdown appears. Avoids showing
     /// a huge, low-signal candidate list on an empty or 1-char
@@ -3045,7 +3064,11 @@ impl Config {
             shell_server_monitor: true,
             panes_shortcut_prefix: " ".to_string(),
             shell_server_monitor_interval_ms: 2000,
-            dropdown_limit: 6,
+            dropdown_limit: Some(6),
+            dropdown_look: "box".to_string(),
+            dropdown_hints: false,
+            dropdown_icons: "ascii".to_string(),
+            dropdown_panel: "none".to_string(),
             dropdown_min_chars: 1,
             segments_min_words: 5,
             dropdown_highlight: false,
@@ -3316,10 +3339,39 @@ impl Config {
                         value
                     ),
                 },
-                "dropdown.limit" => match value.trim().parse::<usize>() {
-                    Ok(n) if n > 0 => self.dropdown_limit = n,
+                "dropdown.limit" => match value.trim() {
+                    "auto" => self.dropdown_limit = None,
+                    number => match number.parse::<usize>() {
+                        Ok(n) if n > 0 => self.dropdown_limit = Some(n),
+                        _ => eprintln!(
+                            "warning: dropdown.limit={:?} is not a positive integer or auto; keeping the previous value",
+                            value
+                        ),
+                    },
+                },
+                "dropdown.look" => match value.trim() {
+                    "box" | "plain" | "card" => self.dropdown_look = value.trim().to_string(),
                     _ => eprintln!(
-                        "warning: dropdown.limit={:?} is not a positive integer; keeping the previous value",
+                        "warning: dropdown.look={:?} is not one of box/plain/card; keeping the previous value",
+                        value
+                    ),
+                },
+                "dropdown.hints" => {
+                    self.dropdown_hints = crate::util::parse_bool(value, false);
+                }
+                "dropdown.icons" => match value.trim() {
+                    "ascii" | "unicode" | "nerd" | "none" => {
+                        self.dropdown_icons = value.trim().to_string()
+                    }
+                    _ => eprintln!(
+                        "warning: dropdown.icons={:?} is not one of ascii/unicode/nerd/none; keeping the previous value",
+                        value
+                    ),
+                },
+                "dropdown.panel" => match value.trim() {
+                    "none" | "tint" => self.dropdown_panel = value.trim().to_string(),
+                    _ => eprintln!(
+                        "warning: dropdown.panel={:?} is not one of none/tint; keeping the previous value",
                         value
                     ),
                 },
@@ -4357,6 +4409,28 @@ impl Config {
         } else {
             Cow::Owned(self.theme.status_bg.clone())
         }
+    }
+
+    /// `dropdown.limit` as written in the config file.
+    fn dropdown_limit_text(&self) -> String {
+        self.dropdown_limit.map_or_else(|| "auto".to_string(), |n| n.to_string())
+    }
+
+    /// The background for `dropdown.panel=tint`: the palette's `bg`
+    /// moved a little toward its `fg`. `None` when either isn't an RGB
+    /// color, since the 16 terminal colors have no shade that subtle.
+    fn panel_css(palette: &[(&'static str, String)]) -> Option<String> {
+        use ratatui::style::Color;
+        let rgb = |key: &str| {
+            let (_, css) = palette.iter().find(|(k, _)| *k == key)?;
+            match crate::tui::theme::resolve_color(css) {
+                Color::Rgb(r, g, b) => Some([r, g, b]),
+                _ => None,
+            }
+        };
+        let (bg, fg) = (rgb("bg")?, rgb("fg")?);
+        let mix = |i: usize| ((u16::from(bg[i]) * 94 + u16::from(fg[i]) * 6) / 100) as u8;
+        Some(crate::tui::theme::color_to_css(Color::Rgb(mix(0), mix(1), mix(2))))
     }
 
     /// Resolved palette as a flat `key=value` block, ready to
@@ -10634,7 +10708,13 @@ fn run_command(args: Args) -> anyhow::Result<()> {
                     "shellserver.monitor.interval" => {
                         println!("{}", cfg.shell_server_monitor_interval_ms)
                     }
-                    "dropdown.limit" => println!("{}", cfg.dropdown_limit),
+                    "dropdown.limit" => println!("{}", cfg.dropdown_limit_text()),
+                    "dropdown.look" => println!("{}", cfg.dropdown_look),
+                    "dropdown.hints" => {
+                        println!("{}", if cfg.dropdown_hints { "on" } else { "off" })
+                    }
+                    "dropdown.icons" => println!("{}", cfg.dropdown_icons),
+                    "dropdown.panel" => println!("{}", cfg.dropdown_panel),
                     "dropdown.minchars" => println!("{}", cfg.dropdown_min_chars),
                     "segments.minwords" => println!("{}", cfg.segments_min_words),
                     "dropdown.highlight" => {
@@ -10701,8 +10781,12 @@ fn run_command(args: Args) -> anyhow::Result<()> {
                     "palette" => {
                         let scheme = crate::tui::TuiSession::persisted_scheme()
                             .unwrap_or_default();
-                        for (key, value) in cfg.resolved_palette(scheme) {
+                        let palette = cfg.resolved_palette(scheme);
+                        for (key, value) in &palette {
                             println!("{key}={value}");
+                        }
+                        if let Some(panel) = Config::panel_css(&palette) {
+                            println!("panel={panel}");
                         }
                     }
                     other => anyhow::bail!("unknown config key: {other}"),
