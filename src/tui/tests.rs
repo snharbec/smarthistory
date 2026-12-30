@@ -22411,8 +22411,9 @@ fn fetch_session_panes_no_op_when_not_in_tmux() {
 /// End-to-end with the REAL current tmux session:
 /// run `fetch_session_panes_impl` with the actual
 /// `$TMUX_PANE` and confirm the current pane is
-/// excluded and every surviving row is well-formed
-/// (pane id `%N`, window id `@N`, source `pane`).
+/// excluded and the surviving rows form a well-formed
+/// tree: a `workspace` header per session, followed by
+/// its `pane` rows (pane id `%N`, window id `@N`).
 /// Skipped if `tmux` isn't on PATH or `$TMUX_PANE`
 /// isn't set (not running inside tmux).
 #[test]
@@ -22423,6 +22424,7 @@ fn fetch_session_panes_end_to_end_real_tmux() {
         return;
     }
     let mut app = directories_test_app(&[]);
+    app.multiplexer = crate::multiplexer::backend_for(crate::multiplexer::MultiplexerKind::Tmux);
     app.session_panes.clear();
     crate::tui::mode::panes::refresh_session_panes_impl(&mut app, &current_pane);
     // The current pane must NOT appear.
@@ -22437,23 +22439,43 @@ fn fetch_session_panes_end_to_end_real_tmux() {
         current_pane,
         ids
     );
-    // Every surviving row is well-formed.
-    for r in &app.session_panes {
+    // Every surviving row is well-formed, and each
+    // header is followed by exactly the panes it counts.
+    let mut rows = app.session_panes.iter().peekable();
+    while let Some(header) = rows.next() {
+        assert_eq!(header.source, "workspace", "expected a session header");
+        assert_eq!(header.session_id, header.command);
         assert!(
-            r.session_id.starts_with('%'),
-            "pane id must look like %N, got {:?}",
-            r.session_id
+            header.output.starts_with('%'),
+            "preview pane id must look like %N, got {:?}",
+            header.output
         );
-        assert!(
-            r.output.starts_with('@'),
-            "window id must look like @N, got {:?}",
-            r.output
+        let mut panes = 0;
+        while let Some(r) = rows.next_if(|r| r.source == "pane") {
+            panes += 1;
+            assert!(
+                r.session_id.starts_with('%'),
+                "pane id must look like %N, got {:?}",
+                r.session_id
+            );
+            assert!(
+                r.output.starts_with('@'),
+                "window id must look like @N, got {:?}",
+                r.output
+            );
+        }
+        let plural = if panes == 1 { "" } else { "s" };
+        // May be followed by ", N waiting".
+        assert_eq!(
+            header.comment.split(',').next(),
+            Some(format!("{panes} pane{plural}").as_str())
         );
-        assert_eq!(r.source, "pane");
     }
     // The last (previously-active) pane must be
-    // bubbled to position 0 so the user can flip
-    // back to it by pressing Enter. Identify it via
+    // listed before the other panes of its window.
+    // Not necessarily at the top of the list: every
+    // window has a last pane, and another session may
+    // come first. Identify it via
     // `tmux display-message -t {last}`. If the last
     // pane happens to equal the current pane (e.g.
     // the env-var quirk in CI) skip the positional
@@ -22465,9 +22487,20 @@ fn fetch_session_panes_end_to_end_real_tmux() {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
     if !last_pane.is_empty() && last_pane != current_pane && ids.contains(&last_pane) {
+        let window = &app
+            .session_panes
+            .iter()
+            .find(|r| r.session_id == last_pane)
+            .unwrap()
+            .output;
+        let first = app
+            .session_panes
+            .iter()
+            .find(|r| r.source == "pane" && r.output == *window)
+            .unwrap();
         assert_eq!(
-            app.session_panes[0].session_id, last_pane,
-            "last pane {} must be at index 0, got order {:?}",
+            first.session_id, last_pane,
+            "last pane {} must come first in its window, got order {:?}",
             last_pane, ids
         );
     }
