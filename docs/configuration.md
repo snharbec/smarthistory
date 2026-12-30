@@ -16,6 +16,7 @@ close enough to spot drift.
 | `~/.local/cache/smarthistory/`    | Runtime cache: `query_history.json` (per-mode recall), `global_query_history.json` (cross-mode recall, `Ctrl+Shift+P`/`Ctrl+Shift+N`), `widget-debug.log` (TUI debug trace), `last_session.json` (the most recent session, for `smarthistory tui` resume). Not hand-edited. |
 | `~/.cache/tmux-history/`          | Per-pane tmux output logs (set via `tmuxpaneoutputdir`).                                                                                                                                                                                                                    |
 | `~/.config/smarthistory/themes/`  | Optional user theme directory (TOML files matching the built-in theme shape).                                                                                                                                                                                               |
+| `~/.config/smarthistory/fig/`     | Optional: your own completion specs, one folder per tool (see [Argument completion](#argument-completion)).                                                                                                                                                                 |
 
 **Loading order** (later wins):
 
@@ -1057,14 +1058,17 @@ wrong. Nothing is downloaded at any other time. `smarthistory specs status` show
 what is installed. Without it, or for a tool it doesn't cover, the dropdown shows
 history only.
 
-**Your own specs** are read from figxit's folder for them,
-`~/.config/figxit/specs/<tool>/` (or `$FIGXIT_USER_SPECS/<tool>/`), and used
+**Your own specs** are read from `~/.config/smarthistory/fig/<tool>/` and used
 instead of the published spec of that tool. They work without
 `smarthistory specs update` too, and changes count from the next key on. Each folder
 has a `generated.json`, and optionally an `edits.json` and a `source.json`, as
 `figxit specs new` writes them. figxit's older `<tool>.js` files are programs and
 aren't read. `smarthistory specs status` lists your specs with what is wrong in
 them; a spec that can't be read is skipped in favor of the published one.
+
+figxit itself keeps such specs in `~/.config/figxit/specs`. To let its commands
+(`figxit specs new`, `test`, `update`) work on the ones here, set
+`FIGXIT_USER_SPECS=~/.config/smarthistory/fig` in your shell.
 
 Options that only some versions of a tool have are listed without checking your
 version.

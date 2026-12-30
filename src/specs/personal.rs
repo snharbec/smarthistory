@@ -1,5 +1,5 @@
-//! Your own specs, in the folders figxit keeps them in:
-//! `~/.config/figxit/specs/<tool>/` with
+//! Your own specs, in `~/.config/smarthistory/fig/<tool>/`. The files are
+//! those of figxit's own folder for them, `~/.config/figxit/specs`:
 //!
 //! - `generated.json`: the spec as read from the tool's help,
 //! - `edits.json` (optional): what to `add` and `edit` in it by hand, and
@@ -263,14 +263,9 @@ fn merge(mut spec: Node, edits: &Node, source: &Node) -> (Node, Vec<String>) {
     (spec, problems)
 }
 
-/// Where figxit looks for your own specs.
+/// `fig`, next to the config file.
 pub(super) fn dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("FIGXIT_USER_SPECS") {
-        return dir.into();
-    }
-    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|dir| dir.is_absolute());
-    let config = config.unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"));
-    config.join("figxit/specs")
+    crate::config_path().unwrap_or_default().with_file_name("fig")
 }
 
 fn read(path: &Path) -> Result<Option<Node>> {
@@ -297,7 +292,8 @@ fn read(path: &Path) -> Result<Option<Node>> {
 pub(super) fn load(dir: &Path, name: &str) -> Result<Option<(Command, Vec<String>)>> {
     // `name` is what was typed. It must not lead out of the folder.
     let valid = |c: char| c.is_alphanumeric() || "_@.+-".contains(c);
-    if name.is_empty() || name.starts_with('.') || !name.chars().all(valid) {
+    // Without a `HOME`, `dir` would be in the current folder.
+    if !dir.is_absolute() || name.is_empty() || name.starts_with('.') || !name.chars().all(valid) {
         return Ok(None);
     }
     let folder = dir.join(name);
@@ -409,6 +405,7 @@ mod tests {
             std::fs::write(dir.join(folder).join("generated.json"), r#"{"name":"x"}"#).unwrap();
         }
         let found = |name: &str| load(&dir.join("specs"), name).unwrap().is_some();
+        assert!(load(Path::new("fig"), "ok").unwrap().is_none(), "never in the current folder");
         let all = ["ok", "none", "", ".", "..", "../specs", "a/b"].map(found);
         let listed = tools(&dir.join("specs"));
         std::fs::remove_dir_all(&dir).unwrap();
