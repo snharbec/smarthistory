@@ -512,8 +512,8 @@ pub(crate) fn ensure_selected_context(app: &mut App) {
         return;
     };
 
-    let (filename, _dir) = match app.merged_rows.get(idx) {
-        Some(r) if r.mode == "todo" => (r.comment.clone(), r.directory.clone()),
+    let filename = match app.merged_rows.get(idx) {
+        Some(r) if r.mode == "todo" => r.comment.clone(),
         _ => return,
     };
 
@@ -521,46 +521,7 @@ pub(crate) fn ensure_selected_context(app: &mut App) {
         return;
     };
     let filepath = notes_dir.join(&filename);
-    if !filepath.is_file() {
-        return;
-    }
-
-    // Read from the shared cache so multiple rows in the same
-    // note file share one disk read.
-    let content = {
-        use std::collections::HashMap;
-        use std::path::PathBuf;
-        let cache: &mut HashMap<PathBuf, String> = &mut app.tags_source_cache;
-        if !cache.contains_key(&filepath) {
-            match std::fs::read_to_string(&filepath) {
-                Ok(s) => {
-                    cache.insert(filepath.clone(), s);
-                }
-                Err(_) => return,
-            }
-        }
-        cache.get(&filepath).cloned().unwrap_or_default()
-    };
-
-    if content.is_empty() {
-        return;
-    }
-
-    let preview: String = content
-        .lines()
-        .take(crate::tui::SOURCE_CONTEXT_LINES)
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    // Syntax-highlight (same as tags / codegraph / notes modes).
-    let filepath_str = filepath.to_string_lossy().into_owned();
-    let highlighted =
-        crate::highlight::highlight_with_bat_auto(&preview, &filepath_str).unwrap_or(preview);
-
-    if let Some(row) = app.merged_rows.get_mut(idx)
-        && row.output != highlighted {
-            row.output = highlighted;
-        }
+    app.show_file_head(idx, &filepath);
 }
 
 impl App {

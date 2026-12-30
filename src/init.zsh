@@ -2957,13 +2957,11 @@ _smarthistory_prime_cache() {
     _smarthistory_index=0
     _smarthistory_query_key="$query_key"
     _smarthistory_last_match=""
-    # Count how many matches we got (one match per non-empty line).
-    local match_count=0
-    local line
-    for line in ${(f)_smarthistory_matches}; do
-        [ -n "$line" ] && match_count=$((match_count + 1))
-    done
-    _smarthistory_debug_log "prime_cache: got $match_count match(es) (LBUFFER=[$LBUFFER], PWD=[$PWD])"
+    # Splitting a long history takes a while; only count for the log.
+    [ "$SMARTHISTORY_DEBUG" = "1" ] || return 0
+    local -a match_lines
+    match_lines=(${(f)_smarthistory_matches})
+    _smarthistory_debug_log "prime_cache: got ${#match_lines} match(es) (LBUFFER=[$LBUFFER], PWD=[$PWD])"
 }
 
 _smarthistory_unescape() {

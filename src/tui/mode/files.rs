@@ -216,44 +216,17 @@ pub(crate) fn ensure_selected_context(app: &mut App) {
         return; // already loaded for this row
     }
 
-    let output = if kind == "directory" {
-        let path = std::path::PathBuf::from(&target_path);
-        if !path.is_dir() {
-            return;
-        }
-        match list_directory_preview(&path) {
-            Some(listing) => listing,
-            None => return,
-        }
-    } else {
-        let path = std::path::PathBuf::from(&target_path);
-        if !path.is_file() {
-            return;
-        }
-        // Read from the shared cache so files that appear in
-        // tags / codegraph results aren't re-read.
-        let content = {
-            let cache: &mut std::collections::HashMap<std::path::PathBuf, String> =
-                &mut app.tags_source_cache;
-            if !cache.contains_key(&path) {
-                match std::fs::read_to_string(&path) {
-                    Ok(s) => {
-                        cache.insert(path.clone(), s);
-                    }
-                    Err(_) => return,
-                }
-            }
-            cache.get(&path).cloned().unwrap_or_default()
-        };
-        if content.is_empty() {
-            return;
-        }
-        let preview: String = content
-            .lines()
-            .take(crate::tui::SOURCE_CONTEXT_LINES)
-            .collect::<Vec<_>>()
-            .join("\n");
-        crate::highlight::highlight_with_bat_auto(&preview, &target_path).unwrap_or(preview)
+    if kind == "file" {
+        app.show_file_head(idx, std::path::Path::new(&target_path));
+        return;
+    }
+
+    let path = std::path::PathBuf::from(&target_path);
+    if !path.is_dir() {
+        return;
+    }
+    let Some(output) = list_directory_preview(&path) else {
+        return;
     };
 
     if let Some(row) = app.merged_rows.get_mut(idx)

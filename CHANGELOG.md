@@ -11,6 +11,14 @@ All notable changes to this project will be documented in this file.
   script does everything over one connection.
 - Rex: a switch refused because the person is typing is retried sooner, after
   0.1 s instead of 0.3 s.
+- `=` mode: the automatic suggestion is requested in the background, once typing
+  pauses for a second. It used to be requested on every key, and the TUI froze
+  until each answer arrived.
+- `/`, `@` and `!` previews: only the start of the selected file is read, and it
+  is highlighted once instead of before every frame. Selecting a large binary
+  file no longer reads all of it ten times a second.
+- Deleting characters no longer runs the search twice in prefix modes.
+- zsh: the first `Up` on a long history is faster.
 
 ### Added
 

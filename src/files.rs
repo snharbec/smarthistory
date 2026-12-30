@@ -53,7 +53,7 @@
 //!   per entry; the `is_dir`, the `len`, and the recursion check
 //!   all derive from the same `Metadata`.
 //! - **Bounded preview reads:** `read_preview_bytes` reads at most
-//!   4 KiB per file via `read()` (not `read_to_string`), and
+//!   64 KiB per file (not `read_to_string`), and
 //!   detects binary files (null bytes) to avoid UTF-8 validation
 //!   on megabytes of binary data.
 //! - **Parallel, streamed walk:** [`spawn_walk`] fans the walk out
@@ -657,50 +657,29 @@ fn compute_display(root: &Path, path: &Path, name: &std::ffi::OsStr) -> String {
     }
 }
 
-/// Read up to 4 KiB of a file for the preview pane, returning
-/// `None` if the file is unreadable, empty, or binary
-/// (heuristic: any NUL byte in the first 4 KiB).
+/// Read up to 64 KiB of a file for the preview pane, returning
+/// `None` if the file is unreadable, empty, or not UTF-8 text
+/// (including any file with a NUL byte in that range).
 ///
-/// **Why bounded:** the previous implementation used
-/// `read_to_string` which allocated the entire file into a
-/// `String` (after UTF-8 validation). For a 1 GB binary file
-/// in a `/` search that's matched, that's a 1 GB allocation
-/// on the walk thread. The bounded `read()` caps the
-/// allocation at 4 KiB and the binary check avoids
-/// `String::from_utf8_lossy` on megabytes of binary data.
-///
-/// Returns `Some(text)` for any non-binary file that contains
-/// at least one byte — even an incomplete single byte is
-/// useful as a hint.
-#[allow(dead_code)]
+/// Bounded because the preview only shows the first lines, while
+/// the selected file can be any size. 64 KiB leaves room for 50
+/// lines of more than 1000 characters each.
 pub fn read_preview_bytes(path: &Path) -> Option<String> {
-    const MAX_PREVIEW: usize = 4096;
-    let mut file = fs::File::open(path).ok()?;
-    let mut buf = vec![0u8; MAX_PREVIEW];
-    let n = file.read(&mut buf).ok()?;
-    if n == 0 {
+    const MAX_PREVIEW: u64 = 64 * 1024;
+    let mut buf = Vec::new();
+    fs::File::open(path).ok()?.take(MAX_PREVIEW).read_to_end(&mut buf).ok()?;
+    if buf.is_empty() || buf.contains(&0) {
         return None;
     }
-    let buf = &buf[..n];
-    // NUL byte is a reliable heuristic for binary files
-    // (text files don't contain NUL except in obscure
-    // encodings). The check is O(n) on 4 KiB which is
-    // cheap.
-    if buf.contains(&0) {
-        return None;
-    }
-    // Truncate to the last complete UTF-8 character
-    // boundary so the render layer doesn't see an
-    // invalid tail. `from_utf8` on the full buffer is
-    // the common case; we trim only if the last char
-    // is cut off.
-    match std::str::from_utf8(buf) {
-        Ok(s) => Some(s.to_string()),
-        Err(e) => {
-            let valid_up_to = e.valid_up_to();
-            Some(String::from_utf8_lossy(&buf[..valid_up_to]).into_owned())
+    // The limit may cut the last character in half (`error_len` is
+    // `None`); drop that part. Any other error means it isn't UTF-8.
+    if let Err(e) = std::str::from_utf8(&buf) {
+        if e.error_len().is_some() || e.valid_up_to() == 0 {
+            return None;
         }
+        buf.truncate(e.valid_up_to());
     }
+    String::from_utf8(buf).ok()
 }
 
 /// Sort `rows` newest-modified first (the `/` mode is for finding
