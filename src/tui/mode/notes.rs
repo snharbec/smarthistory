@@ -341,7 +341,6 @@ pub(crate) fn fetch(app: &mut App) -> Result<Vec<HistoryRow>> {
                         exit_code: 0,
                         timestamp: ts,
                         comment,
-                        output: app.read_note_preview(&note.filename),
                         mode: "note".to_string(),
                         source: String::new(),
                         ..Default::default()
@@ -416,7 +415,6 @@ fn fetch_recent_with_filter(
                         exit_code: 0,
                         timestamp: ts,
                         comment,
-                        output: app.read_note_preview(&note.filename),
                         mode: "note".to_string(),
                         source: String::new(),
                         ..Default::default()
@@ -515,13 +513,8 @@ pub(crate) fn fetch_file_updated_timestamps(
 /// into `output` for preview in the output preview pane.
 /// Called from `App::refresh()` on every selection change so
 /// the preview updates immediately when the user navigates.
-/// `read_note_preview` returns the entire file, which can be
-/// large; the output preview pane clamps the visible lines
-/// but loading the full file into every row is wasteful.
-/// `fetch` stores that whole file in `output`; here we replace it
-/// with only the first `SOURCE_CONTEXT_LINES` lines
-/// so the preview is bounded and the pane shows useful
-/// content without scrolling.
+/// `fetch` leaves `output` empty, so only the notes the user looks
+/// at are read.
 pub(crate) fn ensure_selected_context(app: &mut App) {
     
 

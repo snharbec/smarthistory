@@ -3939,6 +3939,19 @@ tmuxpaneoutputdir=~/custom-tmux
         );
     }
 
+    /// Commands recorded within the same second follow each other in
+    /// the order they were inserted.
+    #[test]
+    fn next_command_candidates_orders_equal_timestamps_by_id() {
+        let conn = report_test_conn();
+        for (command, session) in [("a", "1"), ("b", "1"), ("a", "2"), ("c", "2")] {
+            insert_history(&conn, command, "/", session, 1000);
+        }
+        let next = |session| next_command_candidates(&conn, "a", 5, None, session).unwrap();
+        assert_eq!(next(None), vec![("b".to_string(), 1), ("c".to_string(), 1)]);
+        assert_eq!(next(Some("2")), vec![("c".to_string(), 1)]);
+    }
+
     #[test]
     fn next_command_candidates_respects_limit() {
         let conn = report_test_conn();

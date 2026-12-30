@@ -27,6 +27,8 @@ the binary file again.
   builtin (`_smarthistory_run` in the snippet).
 - If the socket can't be reached (server stopped, `zsh/net/socket` missing),
   the snippet transparently execs the binary instead, exactly as before.
+- If the server accepts a request but doesn't answer, the dropdown's search
+  while typing gives up after a second and stays off for 30 seconds.
 - The server exits on `smarthistory shell-server --stop`, or by itself within
   about ten seconds of its socket file being removed or replaced.
 
